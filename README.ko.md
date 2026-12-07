@@ -3,9 +3,9 @@
 Bloodborne의 macOS 네이티브 포트인 [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac)에
 Apple Silicon의 Metal 레이 트레이싱을 붙이는 패치입니다.
 
-![성당 홀에서 레이 트레이싱 끔/켬](docs/rt-off-on.jpg)
+![폐성 카인허스트에서 레이 트레이싱 끔/켬](docs/rt-off-on.jpg)
 
-*성당 홀, 같은 카메라에서 레이 트레이싱 끔(왼쪽)과 켬(오른쪽). 켜면 창으로 들어온 달빛이 사냥꾼을
+*폐성 카인허스트의 홀, 같은 카메라에서 레이 트레이싱 끔(왼쪽)과 켬(오른쪽). 켜면 창으로 들어온 달빛이 사냥꾼을
 비추고, 공기 중에 빛줄기가 생기며, 바닥에 창살 그림자가 드리워집니다.*
 
 **영상:** [Bloodborne Real-Time Ray Tracing + DLSS 5 Neural Rendering (Mac Studio M5 Max)](https://www.youtube.com/watch?v=sspk2KfWaSQ)

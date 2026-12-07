@@ -3,9 +3,9 @@
 Real-time ray tracing for [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac),
 the native macOS port of Bloodborne, on Apple Silicon's Metal ray tracing.
 
-![Ray tracing off and on in a cathedral hall](docs/rt-off-on.jpg)
+![Ray tracing off and on in Forsaken Castle Cainhurst](docs/rt-off-on.jpg)
 
-*A cathedral hall, same camera, ray tracing off (left) and on (right). With it on, the moonlight
+*A hall of Forsaken Castle Cainhurst, same camera, ray tracing off (left) and on (right). With it on, the moonlight
 through the window lights the hunter, shafts of light hang in the air, and the window's frame
 throws its shadow on the floor.*
 
