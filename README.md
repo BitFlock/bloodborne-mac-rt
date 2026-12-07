@@ -1,0 +1,147 @@
+# bloodborne-mac-rt
+
+Real-time ray tracing for [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac),
+the native macOS port of Bloodborne, on Apple Silicon's Metal ray tracing.
+
+This repository is a patch, not a port. It changes the renderer of
+[bloodborne-runtime](https://github.com/bloodborne-native/bloodborne-runtime) (the runtime that
+bloodborne-mac v0.10.3 ships, commit `c61d264`), and you build the patched runtime yourself
+from source. Everything else (the game's loading, the save format, the launcher's settings)
+stays as bloodborne-runtime makes it. Its design follows
+[bloodborne-pc-path-tracing](https://github.com/Joaovitor404silva/bloodborne-pc-path-tracing)
+by Joaovitor404silva (Vulkan ray tracing for the Windows port), whose first slices and alpha test
+were ported to Metal here.
+
+[한국어 설명](README.ko.md)
+
+## What it adds
+
+All of it runs inside the frame, before MetalFX, at 60 FPS on an M5 Max at 1080p.
+
+- **Shadows from the game's own lights.** The game's local lights are read from its light pass:
+  candles, lanterns, street lamps, fires and the pyre. Each one gets ray-traced soft shadows, with
+  its light shaded as a real source (inverse square, the source's size). The game has shadow maps
+  for only about 22 of them.
+- **Moon shadows** traced per pixel on top of the game's moon shadow map. Ray tracing only ever
+  darkens the game's moonlight, never brightens it.
+- **One bounce of light (GI)** at half resolution, including from geometry off screen that is
+  still in the scene.
+- **Reflections** on glossy surfaces (wet stone, metal) in place of the game's image-based
+  specular.
+- **Volumetric light:** moon shafts and the haze around fire-coloured lamps, with shadow rays.
+- **Auto exposure,** since the scene gets darker without the game's flat ambient.
+- Alpha-tested foliage, fences and cloth in shadow rays. A per-draw acceleration structure cache
+  is refitted for skinned characters (about 2.4 ms of build and refit a frame).
+
+`BB_RT_LOOK=0` (or `rt_look=0`) keeps the shadows and the game's own lighting balance and drops
+the darker "real light" look.
+
+## Requirements
+
+- A Mac with Apple Silicon and macOS 15 or newer. It has been tested on an M5 Max only.
+  Hardware ray tracing starts with M3. On M1 and M2, Metal runs rays on the shader cores, so
+  expect a much lower frame rate (untested).
+- Your own dump of Bloodborne (CUSA03173) with update 1.09, prepared as in bloodborne-mac's
+  [Game files](https://github.com/bloodborne-native/bloodborne-mac/blob/main/docs/guide/game-files.md)
+  guide. No game files are in this repository.
+- What bloodborne-runtime needs to build: Xcode's command line tools and
+  `brew install bash pkgconf glslang nasm cmake ninja spirv-tools clang-format`.
+
+## Build
+
+```bash
+git clone <this repository> bloodborne-mac-rt
+cd bloodborne-mac-rt
+bash scripts/setup.sh
+```
+
+`scripts/setup.sh` clones bloodborne-runtime into `runtime/` at `c61d264`, applies
+`patches/0001-metal-ray-tracing.patch` and runs the runtime's `build.sh`. The first build also
+builds the runtime's dependencies (`runtime/deps/`), which takes about an hour on smaller Macs.
+
+## Run
+
+```bash
+echo "ray_tracing=1" >> runtime/bbport.ini
+BB_GAME_DIR=/path/to/CUSA03173 bash runtime/run.sh
+```
+
+- `run.sh` is bloodborne-runtime's own. It keeps its saves in `runtime/user/` and its settings
+  in `runtime/bbport.ini`, apart from the bloodborne-mac app's. To play your app saves, copy the
+  app's `~/Library/Application Support/bloodborne_mac/user/savedata` into `runtime/user/`. Keep
+  a backup, and don't run the app and this build on the same folder at once.
+- `ray_tracing=1` (or `BB_RT=1` in the environment) switches ray tracing on at start. It also
+  turns on MetalFX and object motion for every draw, which ray tracing builds its scene from.
+- **F9** switches ray tracing off and on while playing, for comparing.
+- The in-game menu (**F1**) has a **Ray tracing** switch under Graphics, applied on restart.
+- The first start after building recompiles the game's shaders, so expect stutter for the first
+  minutes of each area.
+
+Using this build inside the bloodborne-mac app (replacing its `libbbgpu.dylib` and `bb-probe`) is
+not supported or tested.
+
+## Settings
+
+Every ray tracing setting can be given in `bbport.ini` as `rt_<name>=<value>`, which becomes the
+environment variable `BB_RT_<NAME>`. A variable already set in the environment wins.
+
+| `bbport.ini` | Default | What it does |
+| --- | --- | --- |
+| `ray_tracing` | 0 | Ray tracing on (1) at start |
+| `rt_look` | 1 | The "real light" look: direct light, GI, reflections, fog and auto exposure on, the game's ambient lowered. 0: shadows only, the game's balance |
+| `rt_direct` | 1 | The game's local lights shaded as real sources with ray-traced shadows |
+| `rt_shadow_rays` | 32 | Shadow rays per pixel (at half resolution) |
+| `rt_gi` | 1 | One bounce of light |
+| `rt_gi_strength` | 0.7 | Its strength |
+| `rt_reflect` | 1 | Reflections on glossy surfaces |
+| `rt_fog` | 1 | Moon shafts and lamp haze |
+| `rt_auto_exposure` | 1 | Auto exposure |
+| `rt_ambient` | 0.05 | The game's flat ambient light that is kept (1: all of it) |
+| `rt_drama` | 1 | The darker variant of the look (ambient 0.05 rather than 0.15) |
+| `rt_player_light` | 0.15 | The hunter's own fill light that is kept |
+| `rt_moon_max` | 1 | How much ray tracing may brighten the game's moon light (1: it only darkens) |
+| `rt_debug` | 0 | Debug views (hit distance, light terms, ...; see the source) |
+
+The source has about 120 more settings, read by `bbnr_rt.mm`, `bbport_metalfx.mm` and the
+rasterizer. Search the patch for `BB_RT_`.
+
+## Known limits
+
+- **What the scene holds:** the ray-traced scene is the frame's own draws, plus static
+  geometry kept for 10 s after it leaves the screen. A shadow or bounce from something the game
+  never drew (a roof far behind the camera) is missing.
+- **Rare GPU hang:** a GPU hang was seen twice in a menu that renders a small character
+  preview. It has not been reproduced.
+- **Tested setup:** the MoltenVK renderer (`BB_METAL_FRAME=0`) and upscalers other than MetalFX
+  don't run ray tracing. It has been tested only at MetalFX's Native AA preset.
+- **Light table:** `gpu/shim/bbnr_rt_lights.inc` lists where the game's 80 light shaders keep
+  their lights. `tools/rt_light_table.py` rebuilds it from a run with `BBNR_DUMP_SPIRV=<dir>`.
+
+## How it works, briefly
+
+The runtime already records every draw's vertex positions for object motion vectors. After the
+G-buffer pass, each draw becomes a Metal primitive acceleration structure, cached by its index
+buffer and refitted when it is skinned, under one instance structure per frame. The game's
+light pass is snapshotted to read its lights per draw. Then, before MetalFX, a compute pass
+traces shadows, GI, reflections and fog from the depth buffer and composites them into the
+HDR scene colour, with temporal accumulation along the motion vectors. The F9 switch and the
+settings go through the runtime's own `bbport.ini` and menu.
+
+## Credits
+
+- [bloodborne-runtime](https://github.com/bloodborne-native/bloodborne-runtime),
+  [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac) and
+  [bloodborne-launcher](https://github.com/bloodborne-native/bloodborne-launcher) by
+  bloodborne-native: the runtime this patches, its Metal renderer, object motion and MetalFX
+  path. Their own credits (shadPS4 and others) are in the runtime's `docs/CREDITS.md`.
+- [bloodborne-pc-path-tracing](https://github.com/Joaovitor404silva/bloodborne-pc-path-tracing)
+  by Joaovitor404silva: the path tracing design and look guide this follows, its slices 1 and 2,
+  and its alpha test, ported to Metal.
+- Written with Claude (Anthropic).
+
+## License
+
+GPL-2.0-or-later, as bloodborne-runtime and bloodborne-pc-path-tracing (`LICENSE`).
+
+This is an unofficial fan project, not affiliated with Sony Interactive Entertainment,
+FromSoftware or Apple. *Bloodborne* is a trademark of Sony Interactive Entertainment.
