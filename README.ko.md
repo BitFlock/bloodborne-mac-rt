@@ -3,6 +3,15 @@
 Bloodborne의 macOS 네이티브 포트인 [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac)에
 Apple Silicon의 Metal 레이 트레이싱을 붙이는 패치입니다.
 
+![중앙 야남 화형대에서 레이 트레이싱 끔/켬](docs/rt-off-on.jpg)
+
+*중앙 야남 화형대, 같은 카메라에서 레이 트레이싱 끔(왼쪽)과 켬(오른쪽). 켜면 불이 사냥꾼의 그림자를
+드리우고 마차를 비추며, 주변광이 어두워집니다.*
+
+**영상:** [블러드본 실시간 레이 트레이싱 + DLSS 5 뉴럴 렌더링 (Mac Studio M5 Max)](https://www.youtube.com/watch?v=sspk2KfWaSQ)
+여러 장소에서 원본, 레이 트레이싱, 레이 트레이싱 + 뉴럴 렌더링을 비교합니다. 영상의 뉴럴 렌더링은
+[MLX-DLSS](https://github.com/iamwavecut/MLX-DLSS)로 한 오프라인 후처리이며 이 패치에는 들어 있지 않습니다.
+
 이 저장소에는 포트가 아니라 패치가 들어 있습니다. bloodborne-mac v0.10.3이 쓰는
 [bloodborne-runtime](https://github.com/bloodborne-native/bloodborne-runtime)(커밋 `c61d264`)의
 렌더러를 고치며, 패치한 runtime은 직접 빌드해서 씁니다. 설계는 Windows 포트용 Vulkan 레이 트레이싱인
