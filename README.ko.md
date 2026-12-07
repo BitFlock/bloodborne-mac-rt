@@ -43,6 +43,7 @@ M5 Max, 1080p에서 60 FPS를 유지합니다.
 ## 빌드와 실행
 
 ```bash
+git clone https://github.com/kairess/bloodborne-mac-rt.git && cd bloodborne-mac-rt
 bash scripts/setup.sh                        # runtime 클론, 패치 적용, 빌드 (첫 빌드는 의존성까지 최대 1시간)
 echo "ray_tracing=1" >> runtime/bbport.ini
 BB_GAME_DIR=/path/to/CUSA03173 bash runtime/run.sh

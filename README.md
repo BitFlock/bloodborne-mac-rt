@@ -61,7 +61,7 @@ the darker "real light" look.
 ## Build
 
 ```bash
-git clone <this repository> bloodborne-mac-rt
+git clone https://github.com/kairess/bloodborne-mac-rt.git
 cd bloodborne-mac-rt
 bash scripts/setup.sh
 ```
