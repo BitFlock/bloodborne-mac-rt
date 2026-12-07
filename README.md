@@ -3,12 +3,13 @@
 Real-time ray tracing for [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac),
 the native macOS port of Bloodborne, on Apple Silicon's Metal ray tracing.
 
-![Ray tracing off and on at the Central Yharnam pyre](docs/rt-off-on.jpg)
+![Ray tracing off and on in a cathedral hall](docs/rt-off-on.jpg)
 
-*The Central Yharnam pyre, same camera, ray tracing off (left) and on (right). With it on, the
-fire casts the hunter's shadow, lights the carriages, and the ambient light drops.*
+*A cathedral hall, same camera, ray tracing off (left) and on (right). With it on, the moonlight
+through the window lights the hunter, shafts of light hang in the air, and the window's frame
+throws its shadow on the floor.*
 
-**Video:** [블러드본 실시간 레이 트레이싱 + DLSS 5 뉴럴 렌더링 (Mac Studio M5 Max)](https://www.youtube.com/watch?v=sspk2KfWaSQ)
+**Video:** [Bloodborne Real-Time Ray Tracing + DLSS 5 Neural Rendering (Mac Studio M5 Max)](https://www.youtube.com/watch?v=sspk2KfWaSQ)
 compares the original, ray tracing, and ray tracing with neural rendering at several places. The
 neural rendering in it is offline post-processing with
 [MLX-DLSS](https://github.com/iamwavecut/MLX-DLSS) and is not part of this patch.
