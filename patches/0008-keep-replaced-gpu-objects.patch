@@ -1,0 +1,234 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index bddb9f2..c1438a0 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -2781,6 +2781,7 @@ int EnvInt(const char* name, int fallback) {
+ 
+ constexpr uint32_t Pad = 1u << 20;      // view positions before slot 0: negative slot biases
+ constexpr uint32_t Ring = 3;            // frames in flight
++constexpr uint32_t KeepFrames = 16;     // frames a replaced GPU object outlives its last use
+ constexpr uint32_t SamplesPerFrame = 16; // counter samples: convert, BLAS, TLAS, trace, shadows, composite
+ constexpr uint32_t SampleFrames = 256;
+ 
+@@ -2880,7 +2881,12 @@ struct State {
+         id<MTLTexture> inst_tex, inst_albedo;
+     };
+     std::unordered_map<uint64_t, Entry> cache;
+-    std::vector<std::pair<uint32_t, id<MTLAccelerationStructure>>> retired; ///< freed after Ring+2 frames
++    std::vector<std::pair<uint32_t, id<MTLAccelerationStructure>>> retired; ///< freed after KeepFrames frames
++    /// Buffers, textures and acceleration structures replaced by bigger ones, kept KeepFrames frames:
++    /// the frame's command buffers hold no references (commandBufferWithUnretainedReferences), so
++    /// one dropped at once was freed under work still queued or running (a GPU address fault, then
++    /// the GPU stuck: a frame whose light runs outgrew the light buffer replaced it mid-frame).
++    std::vector<std::pair<uint32_t, id>> graveyard;
+     std::vector<std::pair<uint32_t, id<MTLBuffer>>> retired_uvs;
+     id<MTLComputePipelineState> p_uvgather;
+     id<MTLBuffer> inst_recs[Ring], tex_table[Ring];
+@@ -3144,6 +3150,11 @@ State& St() {
+     return s;
+ }
+ 
++/// A GPU object about to be replaced stays alive KeepFrames frames (see State::graveyard).
++static void Bury(State& s, id object) {
++    if (object) s.graveyard.emplace_back(s.frame, object);
++}
++
+ id<MTLComputePipelineState> Pipeline(id<MTLLibrary> lib, NSString* name) {
+     NSError* error = nil;
+     id<MTLFunction> fn = [lib newFunctionWithName:name];
+@@ -3214,6 +3225,7 @@ bool Ready(void* device_handle) {
+         s.p_gi = Pipeline(lib, @"rt_gi");
+         s.p_apply = Pipeline(lib, @"rt_apply");
+         s.p_check = Pipeline(lib, @"rt_check");
++        Bury(s, s.check_counts);
+         s.check_counts = [s.device newBufferWithLength:16 * Ring options:MTLResourceStorageModeShared];
+         s.p_lcull = Pipeline(lib, @"rt_lcull");
+         s.p_shadow = Pipeline(lib, @"rt_shadow");
+@@ -3230,7 +3242,9 @@ bool Ready(void* device_handle) {
+         s.p_grade = Pipeline(lib, @"rt_grade");
+         s.p_dnprep = Pipeline(lib, @"rt_dnprep");
+         s.p_dynprobe = Pipeline(lib, @"rt_dynprobe"); // optional: BB_RT_DYN_NEAR / FAR off without it
++        Bury(s, s.sky_acc);
+         s.sky_acc = [s.device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
++        Bury(s, s.probe_buf);
+         s.probe_buf = [s.device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
+         std::memset(s.probe_buf.contents, 0, 8192);
+         s.f_lcomp_vs = [lib newFunctionWithName:@"rt_lcomp_vs"];
+@@ -3640,6 +3654,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         }
+         const uint64_t view_needed = (uint64_t(Pad) + f.positions_count) * 16;
+         if (!s.view || s.view_bytes < view_needed) {
++            Bury(s, s.view);
+             s.view = [s.device newBufferWithLength:view_needed options:MTLResourceStorageModePrivate];
+             s.view_bytes = view_needed;
+             s.view.label = @"bbnr rt view positions";
+@@ -4034,8 +4049,9 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                 }
+             }
+         }
+-        std::erase_if(s.retired, [&](const auto& r) { return s.frame - r.first > Ring + 2; });
+-        std::erase_if(s.retired_uvs, [&](const auto& r) { return s.frame - r.first > Ring + 2; });
++        std::erase_if(s.retired, [&](const auto& r) { return s.frame - r.first > KeepFrames; });
++        std::erase_if(s.retired_uvs, [&](const auto& r) { return s.frame - r.first > KeepFrames; });
++        std::erase_if(s.graveyard, [&](const auto& r) { return s.frame - r.first > KeepFrames; });
+         {
+             // Diagnostics: keys new or gone since the last frame.
+             std::unordered_map<uint64_t, int> last;
+@@ -4065,6 +4081,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         const uint64_t inst_bytes = insts.size() * sizeof(MTLAccelerationStructureInstanceDescriptor);
+         if (!s.instances[ring] || s.instance_bytes[ring] < inst_bytes) {
+             const uint64_t bytes = inst_bytes * 2;
++            Bury(s, s.instances[ring]);
+             s.instances[ring] = [s.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+             s.instance_bytes[ring] = bytes;
+         }
+@@ -4095,6 +4112,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         {
+             const uint64_t rec_bytes = std::max<uint64_t>(insts.size(), 1) * sizeof(InstRec);
+             if (!s.inst_recs[ring] || s.inst_rec_bytes[ring] < rec_bytes) {
++                Bury(s, s.inst_recs[ring]);
+                 s.inst_recs[ring] = [s.device newBufferWithLength:rec_bytes * 2 options:MTLResourceStorageModeShared];
+                 s.inst_rec_bytes[ring] = s.inst_recs[ring] ? rec_bytes * 2 : 0;
+             }
+@@ -4152,6 +4170,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+             s.stat_alpha_textures += table.size();
+             const uint64_t table_bytes = std::max<size_t>(table.size(), 1) * sizeof(MTLResourceID);
+             if (!s.tex_table[ring] || s.tex_table_bytes[ring] < table_bytes) {
++                Bury(s, s.tex_table[ring]);
+                 s.tex_table[ring] = [s.device newBufferWithLength:table_bytes * 2 options:MTLResourceStorageModeShared];
+                 s.tex_table_bytes[ring] = s.tex_table[ring] ? table_bytes * 2 : 0;
+             }
+@@ -4184,8 +4203,10 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+             const uint32_t n = uint32_t(probe_idx.size());
+             if (s.dyn_probe_cap[ring] < n || !s.dyn_probe_out[ring] || !s.dyn_probe_idx[ring]) {
+                 const uint32_t cap = n + n / 2 + 64;
++                Bury(s, s.dyn_probe_out[ring]);
+                 s.dyn_probe_out[ring] = [s.device newBufferWithLength:uint64_t(cap) * 16
+                                                               options:MTLResourceStorageModeShared];
++                Bury(s, s.dyn_probe_idx[ring]);
+                 s.dyn_probe_idx[ring] = [s.device newBufferWithLength:uint64_t(cap) * 4
+                                                               options:MTLResourceStorageModeShared];
+                 s.dyn_probe_cap[ring] = s.dyn_probe_out[ring] && s.dyn_probe_idx[ring] ? cap : 0;
+@@ -4214,6 +4235,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         const MTLAccelerationStructureSizes tsz = [s.device accelerationStructureSizesWithDescriptor:tdesc];
+         if (!s.tlas[ring] || s.tlas_bytes[ring] < tsz.accelerationStructureSize) {
+             const uint64_t bytes = tsz.accelerationStructureSize * 2;
++            Bury(s, s.tlas[ring]);
+             s.tlas[ring] = [s.device newAccelerationStructureWithSize:bytes];
+             s.tlas_bytes[ring] = bytes;
+         }
+@@ -4221,6 +4243,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         const uint64_t scratch_total = align(scratch_used + tsz.buildScratchBufferSize);
+         if (!s.scratch[ring] || s.scratch_bytes[ring] < scratch_total) {
+             const uint64_t bytes = scratch_total + scratch_total / 2;
++            Bury(s, s.scratch[ring]);
+             s.scratch[ring] = [s.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+             s.scratch_bytes[ring] = bytes;
+         }
+@@ -4400,13 +4423,18 @@ bool Encode(const Frame& f, std::string& error) {
+             const uint64_t bytes = (2 + MaxVoters) * 4;
+             const uint64_t acc_bytes = uint64_t(MaxVoters) * 12 * 4, glow_bytes = uint64_t(MaxVoters) * 4;
+             if (!s.portal_votes[ring]) {
++                Bury(s, s.portal_votes[ring]);
+                 s.portal_votes[ring] = [s.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                 if (s.portal_votes[ring]) std::memset(s.portal_votes[ring].contents, 0, bytes);
++                Bury(s, s.window_acc[ring]);
+                 s.window_acc[ring] = [s.device newBufferWithLength:acc_bytes options:MTLResourceStorageModeShared];
++                Bury(s, s.window_glow[ring]);
+                 s.window_glow[ring] = [s.device newBufferWithLength:glow_bytes options:MTLResourceStorageModeShared];
+                 if (s.window_acc[ring]) std::memset(s.window_acc[ring].contents, 0, acc_bytes);
+                 if (s.window_glow[ring]) std::memset(s.window_glow[ring].contents, 0, glow_bytes);
++                Bury(s, s.window_pts_count[ring]);
+                 s.window_pts_count[ring] = [s.device newBufferWithLength:16 options:MTLResourceStorageModeShared];
++                Bury(s, s.window_pts[ring]);
+                 s.window_pts[ring] = [s.device newBufferWithLength:4096 * 16 options:MTLResourceStorageModeShared];
+                 if (s.window_pts_count[ring]) std::memset(s.window_pts_count[ring].contents, 0, 16);
+                 s.portal_pending[ring] = false;
+@@ -4679,6 +4707,7 @@ bool Encode(const Frame& f, std::string& error) {
+                 FP.frame = s.frame;
+                 FP.history_valid = s.fog_history && f.camera_valid && !f.reset ? 1u : 0u;
+                 if (!s.fog_stats) {
++                    Bury(s, s.fog_stats);
+                     s.fog_stats = [s.device newBufferWithLength:16 * Ring options:MTLResourceStorageModeShared];
+                     std::memset(s.fog_stats.contents, 0, 16 * Ring);
+                 }
+@@ -4772,6 +4801,7 @@ bool Encode(const Frame& f, std::string& error) {
+             // measure this frame.
+             if (s.auto_exposure && s.debug_mode == 0) {
+                 if (!s.lum_stats) {
++                    Bury(s, s.lum_stats);
+                     s.lum_stats = [s.device newBufferWithLength:16 * Ring options:MTLResourceStorageModeShared];
+                     std::memset(s.lum_stats.contents, 0, 16 * Ring);
+                 }
+@@ -4844,6 +4874,7 @@ bool Encode(const Frame& f, std::string& error) {
+                                                      mipmapped:NO];
+                         td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                         td.storageMode = MTLStorageModePrivate;
++                        Bury(s, s.dn_tex[i]);
+                         s.dn_tex[i] = [s.device newTextureWithDescriptor:td];
+                     }
+                 }
+@@ -5431,6 +5462,7 @@ bool BeginLights(void* command_buffer, void* diffuse, void* specular, std::strin
+                                                                    mipmapped:NO];
+                 d.usage = MTLTextureUsageShaderRead;
+                 d.storageMode = MTLStorageModePrivate;
++                Bury(s, s.before[i]);
+                 s.before[i] = [s.device newTextureWithDescriptor:d];
+                 if (!s.before[i]) {
+                     error = "no memory for the light copies";
+@@ -5572,6 +5604,7 @@ bool BeginLocalLights(void* command_buffer, std::string& error) {
+                                                                    mipmapped:NO];
+                 d.usage = MTLTextureUsageShaderRead;
+                 d.storageMode = MTLStorageModePrivate;
++                Bury(s, s.mid[i]);
+                 s.mid[i] = [s.device newTextureWithDescriptor:d];
+                 if (!s.mid[i]) return false;
+             }
+@@ -6282,6 +6315,7 @@ bool EndLights(const Frame& f, std::string& error) {
+         const uint64_t bytes = lights.size() * sizeof(GpuLight);
+         if (!s.lbuf[ring] || s.lbuf_bytes[ring] < s.lbuf_used + bytes) {
+             const uint64_t size = std::max<uint64_t>((s.lbuf_used + bytes) * 2, 1 << 20);
++            Bury(s, s.lbuf[ring]);
+             s.lbuf[ring] = [s.device newBufferWithLength:size options:MTLResourceStorageModeShared];
+             s.lbuf_bytes[ring] = s.lbuf[ring] ? size : 0;
+             s.lbuf_used = 0;
+@@ -6311,6 +6345,7 @@ bool EndLights(const Frame& f, std::string& error) {
+         const uint32_t tiles_x = (w + TileSize - 1) / TileSize, tiles_y = (h + TileSize - 1) / TileSize;
+         const uint64_t tiles_bytes = uint64_t(tiles_x) * tiles_y * TileWords * 4;
+         if (!s.tiles || s.tiles_bytes < tiles_bytes) {
++            Bury(s, s.tiles);
+             s.tiles = [s.device newBufferWithLength:tiles_bytes options:MTLResourceStorageModePrivate];
+             s.tiles_bytes = s.tiles ? tiles_bytes : 0;
+         }
+@@ -6465,6 +6500,7 @@ bool EndLights(const Frame& f, std::string& error) {
+             }
+             if (!wl.empty()) {
+                 if (!s.window_lights[ring]) {
++                    Bury(s, s.window_lights[ring]);
+                     s.window_lights[ring] = [s.device newBufferWithLength:16 * sizeof(WindowLightHost)
+                                                                   options:MTLResourceStorageModeShared];
+                 }
+@@ -6531,6 +6567,7 @@ bool EndLights(const Frame& f, std::string& error) {
+             [enc setBuffer:s.inst_recs[ring] offset:0 atIndex:7];
+             [enc setBuffer:s.tex_table[ring] offset:0 atIndex:8];
+             if (!s.probe_buf) {
++                Bury(s, s.probe_buf);
+                 s.probe_buf = [s.device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
+                 std::memset(s.probe_buf.contents, 0, 8192);
+             }
+@@ -6552,6 +6589,7 @@ bool EndLights(const Frame& f, std::string& error) {
+             [enc setBuffer:s.tiles offset:0 atIndex:3];
+             [enc setBytes:&P length:sizeof(P) atIndex:4];
+             if (!s.shadow_counts) {
++                Bury(s, s.shadow_counts);
+                 s.shadow_counts = [s.device newBufferWithLength:32 * Ring options:MTLResourceStorageModeShared];
+                 std::memset(s.shadow_counts.contents, 0, 32 * Ring);
+             }
+@@ -6658,6 +6696,7 @@ bool EndLights(const Frame& f, std::string& error) {
+             [enc setFragmentBuffer:s.lbuf[ring] offset:offset atIndex:3];
+             [enc setFragmentBuffer:s.tiles offset:0 atIndex:4];
+             if (!s.ncount) {
++                Bury(s, s.ncount);
+                 s.ncount = [s.device newBufferWithLength:(32 + 48 * 4) * 4 options:MTLResourceStorageModeShared];
+                 std::memset(s.ncount.contents, 0, (32 + 48 * 4) * 4);
+             }
