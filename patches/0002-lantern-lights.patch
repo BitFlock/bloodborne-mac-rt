@@ -1,0 +1,274 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index d941071..7e75394 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -568,7 +568,8 @@ struct LightParams {
+     float window_beyond; // BB_RT_WINDOW_BEYOND: its rays go on this far past the glass (m)
+     float moon_reach_out; // BB_RT_MOON_REACH_OUT: outdoors the moon's rays this long (m)
+     float sky_out_max;  // baked sky light up to this is the open sky's (outdoors); above, lamps
+-    float pad_r1, pad_r2;
++    uint lamps;         // composite, the game's own local lights: lanterns raised by BB_RT_FILL_LAMP_MIN
++    uint lamp_gb;       // ... and the G-buffer bound for their normals and highlights
+ };
+ 
+ // A window projector (BB_RT_WINDOW_LIGHT), world space: the moon through one window. Light exists
+@@ -602,6 +603,7 @@ struct GpuLight {
+     float4 spec;  // the game's specular colour (rgb) and power (w)
+     float4 phys;  // x: s² of the inverse-square falloff (0: the game's falloff), y: its core²,
+                   // z: 1/R² of the game's range, w: the source's radius (soft shadows)
++    float4 lamp;  // x: the colour scale BB_RT_FILL_LAMP_MIN gave this lantern (col and spec hold it; <= 1: none)
+ };
+ 
+ // The light's kind (BB_RT_MOTIVATED), in the fraction of col.w (its model stays the integer part):
+@@ -1373,6 +1375,59 @@ fragment CompOut rt_lcomp_fs(float4 pos [[position]], float4 c0 [[color(0)]], fl
+             local1 = (rs * r + hs * L.pad3 + os) * fres * L.dl_spec;
+         }
+     }
++    if (L.direct == 0 && L.lamps != 0 && !stock_half) {
++        // BB_RT_FILL_LAMP_MIN with the game's own local lights: a lantern the game draws dim (the
++        // blue fill lights its post) is raised to lamp brightness. The game's buffers hold its
++        // light at the game's colour; the rest (colour x (k - 1)) is added here, under the same
++        // visible share, whose weights already use the raised colour.
++        const float dz = depth.read(px);
++        if (dz < 1.0f) {
++            const float3 p = view_pos(int2(px), dz, P);
++            float3 n = depth_normal(int2(px), p, depth, P);
++            float gloss = 0.0f;
++            float3 g2 = float3(0.0f);
++            if (L.lamp_gb != 0) {
++                const float3 nw = gnormal.read(px).xyz * 2.0f - 1.0f;
++                const float3 nv = float3(dot(L.view[0].xyz, nw), dot(L.view[1].xyz, nw), dot(L.view[2].xyz, nw));
++                if (dot(nv, nv) > 0.25f) n = normalize(nv);
++                gloss = clamp(gmat.read(px).x, 0.0f, 1.0f);
++                const float3 g = clamp(gspec.read(px).rgb, 0.0f, 1.0f);
++                g2 = g * g;
++            }
++            if (dot(n, p) > 0.0f) n = -n;
++            const float3 v = -normalize(p);
++            const float ndv = clamp(dot(n, v), 0.0f, 1.0f);
++            const float xg = exp2(13.0f * gloss);
++            const uint t = (px.y / TileSize) * L.tiles_x + px.x / TileSize;
++            const uint count = tiles[t * TileWords];
++            float3 ed = float3(0.0f), es = float3(0.0f);
++            for (uint j = 0; j < count; ++j) {
++                device const GpuLight& l = lights[tiles[t * TileWords + 1 + j]];
++                if (!(l.lamp.x > 1.001f)) continue;
++                const float extra = 1.0f - 1.0f / l.lamp.x;
++                float3 ld;
++                float dist;
++                const float3 dd = light_weight(l, p, n, ld, dist);
++                if (all(dd <= 0.0f)) continue;
++                ed += dd * extra;
++                if (L.lamp_gb != 0) {
++                    const float ndl = dot(n, ld);
++                    const float d2 = dist * dist;
++                    const float cone = light_cone(l, p);
++                    const float3 h = normalize(ld + v);
++                    const float pw = max(l.spec.w, 0.01f);
++                    const float sp = max(1.0f, pw * xg / (0.01f * xg + pw));
++                    const bool inv_sq = l.col.w >= 0.5f;
++                    const float sf = inv_sq ? clamp(1.0f - d2 * l.phys.z, 0.0f, 1.0f) * cone * pow(ndl, 0.1f)
++                                            : light_falloff(l, d2) * cone * ndl;
++                    es += max(l.spec.rgb, 0.0f) * (sf * (sp + 2.0f) * 0.125f * pow(max(dot(n, h), 0.0f), sp)) * extra;
++                }
++            }
++            const float3 fres = g2 + (1.0f - g2) * pow(1.0f - ndv, 5.0f) * gloss * gloss;
++            local0 += ed * (1.0f - 0.5f * g2) * r;
++            if (L.lamp_gb != 0) local1 += es * fres * L.dl_spec * r;
++        }
++    }
+     if (L.direct != 0 && L.has_gnormal > 1u && px.x % 4 == 0 && px.y % 4 == 0) {
+         // BB_RT_COMPARE: per cell of an 8x6 grid, the game's local light (every light, unshadowed)
+         // and ours (diffuse + specular, luma x 1000), and the moon's.
+@@ -2598,7 +2653,8 @@ struct LightParams {
+     float moon_key;
+     uint32_t window_count;
+     float window_tint, window_beyond;
+-    float moon_reach_out, sky_out_max, pad_r1, pad_r2;
++    float moon_reach_out, sky_out_max;
++    uint32_t lamps, lamp_gb;
+ };
+ struct WindowLightHost {
+     float c[4], u[4], v[4], n[4], d[4], col[4];
+@@ -2611,8 +2667,9 @@ struct GpuLight {
+     float m[16];
+     float spec[4];
+     float phys[4];
++    float lamp[4]; ///< x: the colour scale BB_RT_FILL_LAMP_MIN gave this lantern (1: none)
+ };
+-static_assert(sizeof(GpuLight) == 128);
++static_assert(sizeof(GpuLight) == 144);
+ 
+ constexpr uint32_t TileSize = 16, TileWords = 512;
+ 
+@@ -2841,6 +2898,27 @@ struct State {
+     float fill_rb = 3.25f; ///< BB_RT_FILL_RB: warm lights of 8 m and up with red under this x blue are fills
+     int window_spots = 1; ///< BB_RT_WINDOW_SPOTS: cool spots up to BB_RT_WINDOW_SPOT_R are moonlight through windows
+     float window_spot_r = 50.0f;
++    // BB_RT_FILL_LAMP_MIN (after bloodborne-pc-path-tracing's Rt::LampFloor): a static warm lamp
++    // or lantern whose colour sums under this is raised to it (2.0: the dimmest regular lamp,
++    // 1.000 0.678 0.498; 0: off). The checkpoint and wall lanterns (0.200 0.150 0.072) are drawn
++    // dim because the blue fill lights their posts; raised, their light and shadows show.
++    float lantern_min = 2.0f;
++    int lantern_settle = 30; ///< BB_RT_LAMP_SETTLE: frames a lantern must hold still before it is raised (then as long again to full)
++    struct LanternTrack {
++        float anchor[3]; ///< world position where it settled (a move of 0.15 m starts over)
++        float w[3];      ///< world position last seen
++        uint32_t first, last;
++        bool logged;
++        // BB_RT_FILL_FLICKER: the colour sum last frame, the sign of its last step over the
++        // threshold, the reversals counted, latched once there are 6: a flame (the game animates
++        // fire lights frame by frame and keeps designer fills constant).
++        float flick_last;
++        int flick_sign;
++        uint32_t flick_turns;
++        bool flickers;
++    };
++    std::vector<LanternTrack> lantern_tracks;
++    float lantern_flicker = 0.01f; ///< BB_RT_FILL_FLICKER: a step over this share of the colour sum counts (0: off)
+     // BB_RT_MOTIVATED: only real sources light the scene (fills removed, the hunter's own a share).
+     int motivated = 1;
+     float player_light = 0.15f;
+@@ -3212,6 +3290,11 @@ bool Ready(void* device_handle) {
+         s.window_spot_r = std::max(1.0f, EnvFloat("BB_RT_WINDOW_SPOT_R", 50.0f));
+         s.flame_rb = std::max(1.0f, EnvFloat("BB_RT_FLAME_RB", 4.0f));
+         s.motivated = EnvInt("BB_RT_MOTIVATED", look ? 1 : 0);
++        s.lantern_min = std::clamp(EnvFloat("BB_RT_FILL_LAMP_MIN", 2.0f), 0.0f, 100.0f);
++        s.lantern_settle = std::clamp(EnvInt("BB_RT_LAMP_SETTLE", 30), 0, 600);
++        s.lantern_flicker = std::clamp(EnvFloat("BB_RT_FILL_FLICKER", 0.01f), 0.0f, 1.0f);
++        std::printf("Ray tracing: lanterns raised to a colour sum of %.2f (BB_RT_FILL_LAMP_MIN; 0: off), after %d still frames\n",
++                    s.lantern_min, s.lantern_settle);
+         s.player_light = std::clamp(EnvFloat("BB_RT_PLAYER_LIGHT", 0.15f), 0.0f, 1.0f);
+         s.direct = EnvInt("BB_RT_DIRECT", look ? 1 : 0);
+         s.compare = EnvInt("BB_RT_COMPARE", 0);
+@@ -5588,6 +5671,84 @@ static void WindowPanes(const State& s, State::WindowInfo& w) {
+     }
+ }
+ 
++// BB_RT_FILL_LAMP_MIN: the colour scale for a static warm lamp or lantern drawn dimmer than a
++// regular lamp, after bloodborne-pc-path-tracing (Rt::WarmEmitter, Rt::FlameColour,
++// Rt::LampFloor): warm (red >= 1, blue 0.4-0.6 x red, or a fire over 3; or the lantern hue, green
++// >= 0.7 x red and blue <= 0.4 x red, at any brightness) or flickering (BB_RT_FILL_FLICKER: a
++// checkpoint lamp, 0.56 0.36 0.20, has neither hue), a flame's colour (green <= 0.9 x red), and
++// still in the world (carried lights, an enemy's lantern, move). 1: leave it as it is.
++float LanternScale(State& s, const Frame& f, const GpuLight& l, const GameLight& g) {
++    const float r = g.col[0], gr = g.col[1], b = g.col[2];
++    const float sum = r + gr + b;
++    if (!(s.lantern_min > 0.0f) || !(sum > 0.0f) || sum >= s.lantern_min || r <= b) return 1.0f;
++    const bool warm = (r >= 1.0f && b < 0.6f * r && (b >= 0.4f * r || r > 3.0f)) ||
++                      (r > 0.0f && gr >= 0.7f * r && b <= 0.4f * r);
++    const bool flame = r > 0.0f && gr <= 0.9f * r;
++    if (!flame) return 1.0f;
++    const float* iv = f.inv_view;
++    float w[3];
++    for (int k = 0; k < 3; ++k) w[k] = iv[k * 4] * l.pos_k[0] + iv[k * 4 + 1] * l.pos_k[1] + iv[k * 4 + 2] * l.pos_k[2] + iv[k * 4 + 3];
++    const auto dist2 = [](const float* a, const float* c) {
++        return (a[0] - c[0]) * (a[0] - c[0]) + (a[1] - c[1]) * (a[1] - c[1]) + (a[2] - c[2]) * (a[2] - c[2]);
++    };
++    // The same light: within 0.15 m of where it was last seen (two lamps on one post stay apart).
++    State::LanternTrack* t = nullptr;
++    float best = 0.15f * 0.15f;
++    for (auto& c : s.lantern_tracks) {
++        const float d2 = dist2(c.w, w);
++        if (d2 < best) {
++            best = d2;
++            t = &c;
++        }
++    }
++    if (!t) {
++        if (s.lantern_tracks.size() >= 1024) {
++            const uint32_t now = s.frame;
++            s.lantern_tracks.erase(std::remove_if(s.lantern_tracks.begin(), s.lantern_tracks.end(),
++                                                  [now](const State::LanternTrack& c) { return c.last + 600 < now; }),
++                                   s.lantern_tracks.end());
++            if (s.lantern_tracks.size() >= 1024) s.lantern_tracks.clear();
++        }
++        s.lantern_tracks.push_back({{w[0], w[1], w[2]}, {w[0], w[1], w[2]}, s.frame, s.frame, false, -1.0f, 0, 0, false});
++        t = &s.lantern_tracks.back();
++    } else if (dist2(t->anchor, w) > 0.15f * 0.15f || t->last + 600 < s.frame) {
++        // Moved (carried) or long unseen: it must hold still again.
++        std::copy(w, w + 3, t->anchor);
++        t->first = s.frame;
++        t->logged = false;
++    }
++    std::copy(w, w + 3, t->w);
++    // Flicker, once a frame (a frame can have more than one light pass).
++    if (s.lantern_flicker > 0.0f && !t->flickers && (t->last != s.frame || t->flick_last < 0.0f)) {
++        if (t->flick_last > 0.0f) {
++            const float step = sum - t->flick_last;
++            if (std::fabs(step) > s.lantern_flicker * std::max(sum, t->flick_last)) {
++                const int sign = step > 0.0f ? 1 : -1;
++                if (t->flick_sign != 0 && sign != t->flick_sign) ++t->flick_turns;
++                t->flick_sign = sign;
++            }
++        }
++        t->flick_last = sum;
++        if (t->flick_turns >= 6) t->flickers = true;
++    }
++    t->last = s.frame;
++    if (!warm && !t->flickers) return 1.0f;
++    const float settle = float(s.lantern_settle);
++    const float age = float(s.frame - t->first);
++    const float ramp = settle > 0.0f ? std::clamp((age - settle) / settle, 0.0f, 1.0f) : 1.0f;
++    const float full = s.lantern_min / sum;
++    if (ramp >= 1.0f && !t->logged) {
++        t->logged = true;
++        static int printed = 0;
++        if (printed++ < 40) {
++            std::printf("Ray tracing: lantern at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m, %s) raised %.1fx\n", w[0], w[1],
++                        w[2], r, gr, b, l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f,
++                        warm ? "warm hue" : "flickers", full);
++        }
++    }
++    return 1.0f + (full - 1.0f) * ramp;
++}
++
+ bool EndLights(const Frame& f, std::string& error) {
+     State& s = St();
+     std::scoped_lock lock{s.mutex};
+@@ -5674,9 +5835,16 @@ bool EndLights(const Frame& f, std::string& error) {
+             }
+             const double r2 = g.model == 2 ? double(g.value) * g.value : 1.0 / double(g.value);
+             l.pos_k[3] = float(1.0 / (r2 * scale * scale));
+-            const int kind = LightKind(s, f, l, g);
++            int kind = LightKind(s, f, l, g);
++            // BB_RT_FILL_LAMP_MIN: a dim lantern raised to lamp brightness, a real source.
++            const float lantern = kind != 2 ? LanternScale(s, f, l, g) : 1.0f;
++            if (lantern > 1.0f) {
++                kind = 0;
++                for (int k = 0; k < 3; ++k) l.col[k] *= lantern;
++            }
++            l.lamp[0] = lantern;
+             l.col[3] = (g.model == 1 ? 1.0f : 0.0f) + 0.1f * float(kind);
+-            for (int k = 0; k < 3; ++k) l.spec[k] = g.spec[k];
++            for (int k = 0; k < 3; ++k) l.spec[k] = g.spec[k] * lantern;
+             l.spec[3] = g.power;
+             l.phys[2] = l.pos_k[3]; // the game's range
+             if (direct && kind == 0) {
+@@ -5967,6 +6135,17 @@ bool EndLights(const Frame& f, std::string& error) {
+         L.pad4 = s.motivated ? 1.0f : 0.0f;
+         L.direct = direct ? 1u : 0u;
+         L.has_gnormal = direct ? (s.compare ? 2u : 1u) : 0u;
++        {
++            uint32_t lamps = 0;
++            for (const GpuLight& gl : lights) lamps += gl.lamp[0] > 1.001f ? 1u : 0u;
++            L.lamps = direct || s.seg_lights.empty() ? 0u : lamps;
++            L.lamp_gb = L.lamps != 0 && s.gbuf[0] && s.gbuf[1] && s.set_ids && s.gbuf[0].width == depth.width &&
++                                s.gbuf[0].height == depth.height && s.gbuf[1].width == depth.width &&
++                                s.gbuf[1].height == depth.height && s.set_ids.width == depth.width &&
++                                s.set_ids.height == depth.height
++                            ? 1u
++                            : 0u;
++        }
+         L.dl_spec = s.dl_spec;
+         L.dl_wrap = s.dl_wrap;
+         L.dl_clear = s.dl_clear;
+@@ -6240,7 +6419,7 @@ bool EndLights(const Frame& f, std::string& error) {
+                                                (s.debug_mode >= 19 && s.debug_mode <= 26) || s.debug_mode == 33
+                                            ? s.debug_mode : (s.refl_split ? 2 : 0))};
+             [enc setFragmentTexture:do_refl ? s.refls[s.frame & 1] : s.ratio atIndex:6];
+-            const bool gb = do_refl || direct;
++            const bool gb = do_refl || direct || L.lamp_gb != 0;
+             [enc setFragmentTexture:gb ? s.gbuf[0] : s.ratio atIndex:7];
+             [enc setFragmentTexture:gb ? s.gbuf[1] : s.ratio atIndex:8];
+             [enc setFragmentTexture:gb ? s.set_ids : s.ratio atIndex:9];
