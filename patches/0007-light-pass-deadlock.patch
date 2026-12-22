@@ -1,0 +1,69 @@
+diff --git a/gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm b/gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm
+index abfa3ff..831fff0 100644
+--- a/gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm
++++ b/gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm
+@@ -1246,7 +1246,18 @@ void SetDevice(void* device, void* vkqueue) {
+     const VkDevice vk_device = static_cast<VkDevice>(device);
+     if (NativeBoot()) {
+         id<MTLDevice> metal = MTLCreateSystemDefaultDevice();
+-        queue = [metal newCommandQueue];
++        // Metal's default queue holds 64 command buffers made and not yet done; the 65th waits for
++        // one to finish. The frame's segments (up to 64 a submission) and the ray tracing patch's
++        // light runs (a command buffer each at their start and end) are all made before the
++        // submission commits them, so a frame with many light runs waited on itself forever.
++        // BB_METAL_QUEUE_DEPTH: the limit (default 1024).
++        static const unsigned depth = [] {
++            const char* e = std::getenv("BB_METAL_QUEUE_DEPTH");
++            const long v = e && *e ? std::strtol(e, nullptr, 10) : 1024;
++            return unsigned(v < 64 ? 64 : v > 8192 ? 8192 : v);
++        }();
++        queue = [metal newCommandQueueWithMaxCommandBufferCount:depth];
++        std::printf("Metal backend: command queue holds %u command buffers (BB_METAL_QUEUE_DEPTH)\n", depth);
+         if (!queue) {
+             std::printf("Metal backend: failed to make a Metal command queue\n");
+             frame_enabled = false;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 95f1cf0..c6a7bf4 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -3921,6 +3921,10 @@ void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
+     if ((!shader && !directional) || !target || !cb_descs[1].first || !db_desc.first) return;
+     if (!rt_lights_open) {
+         if (!BbRt::Ready(MetalLayer::MtlDevice())) return;
++        // Not hooked (BB_RT_SHADOWS=0): no command buffer of its own for each light draw. Each one
++        // took a Metal command buffer that the queue counts until it is done, and the 64th waited
++        // for the queue forever: the frame never went out.
++        if (!BbRt::LightsWanted()) return;
+         const auto texture = [this](VideoCore::ImageId id) {
+             auto& image = texture_cache.GetImage(id);
+             runtime.ResolvePendingClear(&image, Runtime::ClearResolveReason::Copy);
+diff --git a/gpu/shim/bbnr_rt.h b/gpu/shim/bbnr_rt.h
+index 4e0c546..6a2c08b 100644
+--- a/gpu/shim/bbnr_rt.h
++++ b/gpu/shim/bbnr_rt.h
+@@ -47,6 +47,8 @@ bool Requested();
+ /// Requested, and the kernels compiled on this device (first call compiles; `device` an
+ /// id<MTLDevice>). False with the reason printed once.
+ bool Ready(void* device);
++/// Whether the light pass is hooked at all (ready and BB_RT_SHADOWS on): BeginLights would accept a run.
++bool LightsWanted();
+ 
+ /// One G-buffer draw whose clip positions object motion stored this frame: position of index
+ /// `i` of instance `k` at positions[store + i + slot_bias + k * vertices].
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index edfa386..bddb9f2 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -5403,6 +5403,12 @@ void AddLights(const LightShader* shader, const void* const* data, const uint64_
+     }
+ }
+ 
++bool LightsWanted() {
++    State& s = St();
++    std::scoped_lock lock{s.mutex};
++    return s.ok && s.shadows;
++}
++
+ bool BeginLights(void* command_buffer, void* diffuse, void* specular, std::string& error) {
+     State& s = St();
+     std::scoped_lock lock{s.mutex};
