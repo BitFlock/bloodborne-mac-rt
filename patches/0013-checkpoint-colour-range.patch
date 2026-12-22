@@ -1,0 +1,20 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index abc9046..e67bec2 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -6264,11 +6264,13 @@ bool EndLights(const Frame& f, std::string& error) {
+             FlameFx flame;
+             float lantern = kind != 2 ? LanternScale(s, f, l, g, &flame) : 1.0f;
+             // BB_RT_CHECKPOINT_GAIN: the checkpoint lamp's blue-white light (its colour's ratios
+-            // and its 6 m range; not a spot).
++            // and its 6 m range; not a spot). The game fades it in as the hunter comes near and its
++            // hue shifts while it does (0.460 0.738 1.000 on the way, 0.961 1.398 2.600 lit): the
++            // ratios take both, blue over green over red.
+             if (lantern <= 1.0f && kind != 2 && s.checkpoint_gain > 1.0f && !g.spot && g.col[0] > 0.0f) {
+                 const float gr = g.col[1] / g.col[0], br = g.col[2] / g.col[0];
+                 const float R = l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f;
+-                if (gr >= 1.3f && gr <= 1.6f && br >= 2.4f && br <= 3.0f && R >= 4.5f && R <= 7.5f) {
++                if (gr >= 1.2f && gr <= 1.9f && br >= 1.8f && br <= 3.2f && br > gr && R >= 4.5f && R <= 7.5f) {
+                     lantern = s.checkpoint_gain;
+                     const float* iv = f.inv_view;
+                     std::array<float, 3> w;
