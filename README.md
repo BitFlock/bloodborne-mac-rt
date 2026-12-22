@@ -25,6 +25,51 @@ were ported to Metal here.
 
 [한국어 설명](README.ko.md)
 
+## This fork
+
+Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` to `0017`.
+`scripts/setup.sh` applies all of them.
+
+**Fixes**
+
+- Black screen at exactly 1920×1080 with Native AA, also in stock bloodborne-mac.
+- Hangs with `BB_RT_SHADOWS=0` and where the game draws a water mirror.
+- GPU resources freed or overwritten while the GPU still used them.
+- A torch held still could cast its shadows the wrong way.
+
+**Additions**
+
+- Dim lamps, lanterns and fires become real light sources with shadows, as with
+  bloodborne-pc-path-tracing's `LampFloor`.
+- Flames flicker and sway, big fires are brighter and fire pits lift their light out of the
+  pile, as in bloodborne-pc-path-tracing.
+- Separate brightness for lanterns and for the checkpoint lamp.
+- Distant animated models are refitted less often (about 1 ms less BLAS time).
+
+**Settings**
+
+| Variable | Default | Effect |
+|---|---|---|
+| `BB_RT_FILL_LAMP_MIN` | 2 | Colour sum dim lamps are raised to. 0: off |
+| `BB_RT_LANTERN_GAIN` | 1 | Extra factor for raised wall and street lanterns |
+| `BB_RT_CHECKPOINT_GAIN` | 1 | Factor for the checkpoint lamp, on top of the floor |
+| `BB_RT_CHECKPOINT_FADE` | 60 | Frames over which that factor fades in |
+| `BB_RT_RAISE_CARRIED` | 1 | Raise carried torches too. 0: fixtures only |
+| `BB_RT_FLAME_FX` | 1 | Flicker, sway, big-fire gain and fire lift. 0: off |
+| `BB_RT_EMITTER_FLICKER` | 2.5 | Gain on the game's own flame flicker |
+| `BB_RT_EMITTER_STEADY_FLICKER` | 0.35 | Flicker added to flames the game keeps steady |
+| `BB_RT_EMITTER_SWAY` | 0.15 | Sway of carried flames and big fires (m) |
+| `BB_RT_FIXED_SWAY` | 0.015 | Sway of fixed flames (m) |
+| `BB_RT_EMITTER_BIG_GAIN` | 1.5 | Brightness of big fires |
+| `BB_RT_FIRE_LIFT` | 0.5 | How far fire pits lift their light (m) |
+| `BB_RT_FIRE_LIFT_RMIN` | 10 | Smallest range of a fire that counts as a fire pit (m) |
+| `BB_RT_DYN_NEAR` / `BB_RT_DYN_FAR` | 10 / 25 | Distances (m) beyond which animated models refit every 2nd / 4th frame. 0: off |
+| `BB_METAL_QUEUE_DEPTH` | 1024 | Command buffers Metal's queue may hold |
+
+The flicker and sway defaults come from bloodborne-pc-path-tracing, whose soft light sources and
+GI hide much of them. With small light sources and `BB_RT_LOOK=0`, smaller values look better:
+`BB_RT_EMITTER_FLICKER=1 BB_RT_EMITTER_STEADY_FLICKER=0.15 BB_RT_EMITTER_SWAY=0.03 BB_RT_FIXED_SWAY=0.005`.
+
 ## What it adds
 
 All of it runs inside the frame, before MetalFX, at 60 FPS on an M5 Max at 1080p.
@@ -61,13 +106,14 @@ the darker "real light" look.
 ## Build
 
 ```bash
-git clone https://github.com/kairess/bloodborne-mac-rt.git
+git clone https://github.com/BitFlock/bloodborne-mac-rt.git
 cd bloodborne-mac-rt
 bash scripts/setup.sh
 ```
 
-`scripts/setup.sh` clones bloodborne-runtime into `runtime/` at `c61d264`, applies
-`patches/0001-metal-ray-tracing.patch` and runs the runtime's `build.sh`. The first build also
+`scripts/setup.sh` clones bloodborne-runtime into `runtime/` at `c61d264`, applies the patches in
+`patches/` in order and runs the runtime's `build.sh`. Run it again after pulling new patches: it
+applies only the ones not applied yet. The first build also
 builds the runtime's dependencies (`runtime/deps/`), which takes about an hour on smaller Macs.
 
 ## Run
