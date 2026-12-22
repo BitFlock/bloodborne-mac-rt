@@ -1,0 +1,194 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index 5a1c711..4b16e60 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -2923,12 +2923,16 @@ struct State {
+     // 1.000 0.678 0.498; 0: off). The checkpoint and wall lanterns (0.200 0.150 0.072) are drawn
+     // dim because the blue fill lights their posts; raised, their light and shadows show.
+     float lantern_min = 2.0f;
+-    int lantern_settle = 30; ///< BB_RT_LAMP_SETTLE: frames a lantern must hold still before it is raised (then as long again to full)
++    // A flame-coloured light across frames (bloodborne-pc-path-tracing's fill_vis entry and
++    // DirectTrack): where it was first and last seen, its colour sum, and what it latched.
+     struct LanternTrack {
+-        float anchor[3]; ///< world position where it settled (a move of 0.15 m starts over)
++        float anchor[3]; ///< world position where it was first seen
+         float w[3];      ///< world position last seen
+         uint32_t first, last;
+         bool logged;
++        float sum;   ///< the game's colour sum last frame (a match needs a similar one)
++        bool warm;   ///< latched: Rt::WarmEmitter's hue once
++        bool mobile; ///< latched: moved over 0.5 m from where it was first seen (carried)
+         // BB_RT_FILL_FLICKER: the colour sum last frame, the sign of its last step over the
+         // threshold, the reversals counted, latched once there are 6: a flame (the game animates
+         // fire lights frame by frame and keeps designer fills constant).
+@@ -3323,10 +3327,10 @@ bool Ready(void* device_handle) {
+         s.flame_rb = std::max(1.0f, EnvFloat("BB_RT_FLAME_RB", 4.0f));
+         s.motivated = EnvInt("BB_RT_MOTIVATED", look ? 1 : 0);
+         s.lantern_min = std::clamp(EnvFloat("BB_RT_FILL_LAMP_MIN", 2.0f), 0.0f, 100.0f);
+-        s.lantern_settle = std::clamp(EnvInt("BB_RT_LAMP_SETTLE", 30), 0, 600);
+         s.lantern_flicker = std::clamp(EnvFloat("BB_RT_FILL_FLICKER", 0.01f), 0.0f, 1.0f);
+-        std::printf("Ray tracing: lanterns raised to a colour sum of %.2f (BB_RT_FILL_LAMP_MIN; 0: off), after %d still frames\n",
+-                    s.lantern_min, s.lantern_settle);
++        std::printf("Ray tracing: lamps raised to a colour sum of %.2f (BB_RT_FILL_LAMP_MIN; 0: off; as "
++                    "bloodborne-pc-path-tracing's LampFloor)\n",
++                    s.lantern_min);
+         s.player_light = std::clamp(EnvFloat("BB_RT_PLAYER_LIGHT", 0.15f), 0.0f, 1.0f);
+         s.direct = EnvInt("BB_RT_DIRECT", look ? 1 : 0);
+         s.compare = EnvInt("BB_RT_COMPARE", 0);
+@@ -5820,82 +5824,115 @@ static void WindowPanes(const State& s, State::WindowInfo& w) {
+     }
+ }
+ 
+-// BB_RT_FILL_LAMP_MIN: the colour scale for a static warm lamp or lantern drawn dimmer than a
+-// regular lamp, after bloodborne-pc-path-tracing (Rt::WarmEmitter, Rt::FlameColour,
+-// Rt::LampFloor): warm (red >= 1, blue 0.4-0.6 x red, or a fire over 3; or the lantern hue, green
+-// >= 0.7 x red and blue <= 0.4 x red, at any brightness) or flickering (BB_RT_FILL_FLICKER: a
+-// checkpoint lamp, 0.56 0.36 0.20, has neither hue), a flame's colour (green <= 0.9 x red), and
+-// still in the world (carried lights, an enemy's lantern, move). 1: leave it as it is.
++// BB_RT_FILL_LAMP_MIN: bloodborne-pc-path-tracing's Rt::LampFloor, as its light pass applies it.
++// A flame-coloured light (green <= 0.9 x red, red over blue) is an emitter once it showed the warm
++// hue (Rt::WarmEmitter: red >= 1 with blue 0.4-0.6 x red or a fire over 3, or the lantern hue at any
++// brightness: green >= 0.7 x red, blue <= 0.4 x red) or flickered (BB_RT_FILL_FLICKER: 6 reversals
++// of a step over 1 %); both latch, and an emitter is raised to the floor at once, every frame. A
++// light within 2 m of a still emitter is its fixture's own light (BB_RT_FILL_CLUSTER) and is raised
++// too unless it is carried: within 1 m of a light that moved over 0.5 m. Not ported: the enclosure
++// measure and the held-torch test by the fire effect (the hand torch is brighter than the floor).
+ float LanternScale(State& s, const Frame& f, const GpuLight& l, const GameLight& g) {
+     const float r = g.col[0], gr = g.col[1], b = g.col[2];
+     const float sum = r + gr + b;
+-    if (!(s.lantern_min > 0.0f) || !(sum > 0.0f) || sum >= s.lantern_min || r <= b) return 1.0f;
+-    const bool warm = (r >= 1.0f && b < 0.6f * r && (b >= 0.4f * r || r > 3.0f)) ||
+-                      (r > 0.0f && gr >= 0.7f * r && b <= 0.4f * r);
++    if (!(s.lantern_min > 0.0f) || !(sum > 0.0f) || r <= b) return 1.0f;
+     const bool flame = r > 0.0f && gr <= 0.9f * r;
+     if (!flame) return 1.0f;
++    const bool warm = (r >= 1.0f && b < 0.6f * r && (b >= 0.4f * r || r > 3.0f)) ||
++                      (r > 0.0f && gr >= 0.7f * r && b <= 0.4f * r);
+     const float* iv = f.inv_view;
+     float w[3];
+     for (int k = 0; k < 3; ++k) w[k] = iv[k * 4] * l.pos_k[0] + iv[k * 4 + 1] * l.pos_k[1] + iv[k * 4 + 2] * l.pos_k[2] + iv[k * 4 + 3];
+     const auto dist2 = [](const float* a, const float* c) {
+         return (a[0] - c[0]) * (a[0] - c[0]) + (a[1] - c[1]) * (a[1] - c[1]) + (a[2] - c[2]) * (a[2] - c[2]);
+     };
+-    // The same light: within 0.15 m of where it was last seen (two lamps on one post stay apart).
++    // The same light: the nearest one of an earlier frame within 1 m with a similar colour sum
++    // (each claimed once a frame; a repeat in this frame's other light pass within 5 cm).
+     State::LanternTrack* t = nullptr;
+-    float best = 0.15f * 0.15f;
++    float best = 1.0f;
+     for (auto& c : s.lantern_tracks) {
+         const float d2 = dist2(c.w, w);
++        if (c.last == s.frame) {
++            if (d2 < 0.05f * 0.05f) {
++                t = &c;
++                break;
++            }
++            continue;
++        }
++        if (c.last + 600 < s.frame) continue;
++        if (std::fabs(c.sum - sum) > 0.25f * std::max(c.sum, sum)) continue;
+         if (d2 < best) {
+             best = d2;
+             t = &c;
+         }
+     }
+     if (!t) {
+-        if (s.lantern_tracks.size() >= 1024) {
++        if (s.lantern_tracks.size() >= 2048) {
+             const uint32_t now = s.frame;
+             s.lantern_tracks.erase(std::remove_if(s.lantern_tracks.begin(), s.lantern_tracks.end(),
+                                                   [now](const State::LanternTrack& c) { return c.last + 600 < now; }),
+                                    s.lantern_tracks.end());
+-            if (s.lantern_tracks.size() >= 1024) s.lantern_tracks.clear();
+-        }
+-        s.lantern_tracks.push_back({{w[0], w[1], w[2]}, {w[0], w[1], w[2]}, s.frame, s.frame, false, -1.0f, 0, 0, false});
++            if (s.lantern_tracks.size() >= 2048) s.lantern_tracks.clear();
++        }
++        State::LanternTrack n{};
++        std::copy(w, w + 3, n.anchor);
++        std::copy(w, w + 3, n.w);
++        n.first = s.frame;
++        n.last = s.frame - 1;
++        n.flick_last = -1.0f;
++        n.sum = sum;
++        s.lantern_tracks.push_back(n);
+         t = &s.lantern_tracks.back();
+-    } else if (dist2(t->anchor, w) > 0.15f * 0.15f || t->last + 600 < s.frame) {
+-        // Moved (carried) or long unseen: it must hold still again.
+-        std::copy(w, w + 3, t->anchor);
+-        t->first = s.frame;
+-        t->logged = false;
+     }
+-    std::copy(w, w + 3, t->w);
+-    // Flicker, once a frame (a frame can have more than one light pass).
+-    if (s.lantern_flicker > 0.0f && !t->flickers && (t->last != s.frame || t->flick_last < 0.0f)) {
+-        if (t->flick_last > 0.0f) {
+-            const float step = sum - t->flick_last;
+-            if (std::fabs(step) > s.lantern_flicker * std::max(sum, t->flick_last)) {
+-                const int sign = step > 0.0f ? 1 : -1;
+-                if (t->flick_sign != 0 && sign != t->flick_sign) ++t->flick_turns;
+-                t->flick_sign = sign;
++    if (t->last != s.frame) {
++        if (dist2(t->anchor, w) > 0.5f * 0.5f) t->mobile = true;
++        std::copy(w, w + 3, t->w);
++        // Flicker, once a frame.
++        if (s.lantern_flicker > 0.0f && !t->flickers) {
++            if (t->flick_last > 0.0f) {
++                const float step = sum - t->flick_last;
++                if (std::fabs(step) > s.lantern_flicker * std::max(sum, t->flick_last)) {
++                    const int sign = step > 0.0f ? 1 : -1;
++                    if (t->flick_sign != 0 && sign != t->flick_sign) ++t->flick_turns;
++                    t->flick_sign = sign;
++                }
+             }
++            t->flick_last = sum;
++            if (t->flick_turns >= 6) t->flickers = true;
++        }
++        t->sum = sum;
++        t->last = s.frame;
++    }
++    if (warm) t->warm = true;
++    if (sum >= s.lantern_min) return 1.0f; // tracked (it may be carried), nothing to raise
++    const bool emitter = t->warm || t->flickers;
++    const char* why = t->warm ? "warm hue" : "flickers";
++    if (!emitter) {
++        // Its fixture's own light: within 2 m of a still emitter, and not carried.
++        bool cluster = false;
++        for (const auto& c : s.lantern_tracks) {
++            if (&c == t || c.mobile || !(c.warm || c.flickers) || c.last + 2 < s.frame) continue;
++            if (dist2(c.w, w) <= 2.0f * 2.0f) {
++                cluster = true;
++                break;
++            }
++        }
++        if (!cluster) return 1.0f;
++        for (const auto& c : s.lantern_tracks) {
++            if (c.mobile && c.last + 2 >= s.frame && dist2(c.w, w) <= 1.0f) return 1.0f;
+         }
+-        t->flick_last = sum;
+-        if (t->flick_turns >= 6) t->flickers = true;
++        why = "next to a lamp";
+     }
+-    t->last = s.frame;
+-    if (!warm && !t->flickers) return 1.0f;
+-    const float settle = float(s.lantern_settle);
+-    const float age = float(s.frame - t->first);
+-    const float ramp = settle > 0.0f ? std::clamp((age - settle) / settle, 0.0f, 1.0f) : 1.0f;
+     const float full = s.lantern_min / sum;
+-    if (ramp >= 1.0f && !t->logged) {
++    if (!t->logged) {
+         t->logged = true;
+         static int printed = 0;
+         if (printed++ < 40) {
+-            std::printf("Ray tracing: lantern at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m, %s) raised %.1fx\n", w[0], w[1],
+-                        w[2], r, gr, b, l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f,
+-                        warm ? "warm hue" : "flickers", full);
++            std::printf("Ray tracing: lamp at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m, %s) raised %.1fx\n", w[0], w[1],
++                        w[2], r, gr, b, l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f, why, full);
+         }
+     }
+-    return 1.0f + (full - 1.0f) * ramp;
++    return full;
+ }
+ 
+ bool EndLights(const Frame& f, std::string& error) {
