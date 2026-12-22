@@ -1,0 +1,37 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index 4b16e60..afdfe85 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -2923,6 +2923,9 @@ struct State {
+     // 1.000 0.678 0.498; 0: off). The checkpoint and wall lanterns (0.200 0.150 0.072) are drawn
+     // dim because the blue fill lights their posts; raised, their light and shadows show.
+     float lantern_min = 2.0f;
++    // BB_RT_LANTERN_GAIN: a further factor for the raised lights with the lantern hue only (green
++    // >= 0.7 x red, blue <= 0.4 x red: the checkpoint and wall lanterns), not the other lamps.
++    float lantern_gain = 1.0f;
+     // A flame-coloured light across frames (bloodborne-pc-path-tracing's fill_vis entry and
+     // DirectTrack): where it was first and last seen, its colour sum, and what it latched.
+     struct LanternTrack {
+@@ -3328,6 +3331,10 @@ bool Ready(void* device_handle) {
+         s.motivated = EnvInt("BB_RT_MOTIVATED", look ? 1 : 0);
+         s.lantern_min = std::clamp(EnvFloat("BB_RT_FILL_LAMP_MIN", 2.0f), 0.0f, 100.0f);
+         s.lantern_flicker = std::clamp(EnvFloat("BB_RT_FILL_FLICKER", 0.01f), 0.0f, 1.0f);
++        s.lantern_gain = std::clamp(EnvFloat("BB_RT_LANTERN_GAIN", 1.0f), 0.0f, 100.0f);
++        if (s.lantern_gain != 1.0f)
++            std::printf("Ray tracing: checkpoint and wall lanterns %.2fx brighter again (BB_RT_LANTERN_GAIN)\n",
++                        s.lantern_gain);
+         std::printf("Ray tracing: lamps raised to a colour sum of %.2f (BB_RT_FILL_LAMP_MIN; 0: off; as "
+                     "bloodborne-pc-path-tracing's LampFloor)\n",
+                     s.lantern_min);
+@@ -5923,7 +5930,10 @@ float LanternScale(State& s, const Frame& f, const GpuLight& l, const GameLight&
+         }
+         why = "next to a lamp";
+     }
+-    const float full = s.lantern_min / sum;
++    // The checkpoint and wall lanterns: the lantern hue at any brightness.
++    const bool lantern_hue = gr >= 0.7f * r && b <= 0.4f * r;
++    const float full = s.lantern_min / sum * (lantern_hue ? s.lantern_gain : 1.0f);
++    if (lantern_hue) why = "lantern";
+     if (!t->logged) {
+         t->logged = true;
+         static int printed = 0;
