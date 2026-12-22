@@ -1,0 +1,27 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index e67bec2..6b6605c 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -6267,7 +6267,10 @@ bool EndLights(const Frame& f, std::string& error) {
+             // and its 6 m range; not a spot). The game fades it in as the hunter comes near and its
+             // hue shifts while it does (0.460 0.738 1.000 on the way, 0.961 1.398 2.600 lit): the
+             // ratios take both, blue over green over red.
+-            if (lantern <= 1.0f && kind != 2 && s.checkpoint_gain > 1.0f && !g.spot && g.col[0] > 0.0f) {
++            // The game's 1/d² model (model 1) is the lamps' and candles'; Yharnam's many blue
++            // designer fills of 5-7 m (the moon's glow on walls) share the lamp's hue but are
++            // smooth lights (model 0): without this test they were raised too, popping up bright.
++            if (lantern <= 1.0f && kind != 2 && s.checkpoint_gain > 1.0f && !g.spot && g.model == 1 && g.col[0] > 0.0f) {
+                 const float gr = g.col[1] / g.col[0], br = g.col[2] / g.col[0];
+                 const float R = l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f;
+                 if (gr >= 1.2f && gr <= 1.9f && br >= 1.8f && br <= 3.2f && br > gr && R >= 4.5f && R <= 7.5f) {
+@@ -6283,8 +6286,8 @@ bool EndLights(const Frame& f, std::string& error) {
+                     }
+                     if (!seen && s.checkpoint_logged.size() < 64) {
+                         s.checkpoint_logged.push_back(w);
+-                        std::printf("Ray tracing: checkpoint lamp at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m) raised %.1fx\n",
+-                                    w[0], w[1], w[2], g.col[0], g.col[1], g.col[2], R, lantern);
++                        std::printf("Ray tracing: checkpoint lamp at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m, model %d) raised %.1fx\n",
++                                    w[0], w[1], w[2], g.col[0], g.col[1], g.col[2], R, int(g.model), lantern);
+                     }
+                 }
+             }
