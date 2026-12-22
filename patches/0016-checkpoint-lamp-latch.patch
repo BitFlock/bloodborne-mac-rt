@@ -1,0 +1,87 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index e9603e6..6d216f0 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -2960,7 +2960,14 @@ struct State {
+     // show. The game draws it as a fill; the lantern rules above never take it (it is not
+     // flame-coloured). 1: off.
+     float checkpoint_gain = 1.0f;
+-    std::vector<std::array<float, 3>> checkpoint_logged;
++    /// Checkpoint lamps found (world position, frame first found): kept once found, the gain
++    /// fading in over BB_RT_CHECKPOINT_FADE frames.
++    struct CheckpointLamp {
++        std::array<float, 3> w;
++        uint32_t first;
++    };
++    std::vector<CheckpointLamp> checkpoint_lamps;
++    uint32_t checkpoint_fade = 60;
+     // A flame-coloured light across frames (bloodborne-pc-path-tracing's fill_vis entry and
+     // DirectTrack): where it was first and last seen, its colour sum, and what it latched.
+     struct LanternTrack {
+@@ -3426,6 +3433,7 @@ bool Ready(void* device_handle) {
+         s.lantern_flicker = std::clamp(EnvFloat("BB_RT_FILL_FLICKER", 0.01f), 0.0f, 1.0f);
+         s.lantern_gain = std::clamp(EnvFloat("BB_RT_LANTERN_GAIN", 1.0f), 0.0f, 100.0f);
+         s.checkpoint_gain = std::clamp(EnvFloat("BB_RT_CHECKPOINT_GAIN", 1.0f), 1.0f, 100.0f);
++        s.checkpoint_fade = uint32_t(std::clamp(EnvInt("BB_RT_CHECKPOINT_FADE", 60), 1, 6000));
+         // BB_RT_FLAME_FX: bloodborne-pc-path-tracing's flame handling (its BB_RT_EMITTER_* values).
+         s.flame_fx = EnvInt("BB_RT_FLAME_FX", 1);
+         s.raise_carried = EnvInt("BB_RT_RAISE_CARRIED", 1);
+@@ -6304,25 +6312,41 @@ bool EndLights(const Frame& f, std::string& error) {
+             // The game's 1/d² model (model 1) is the lamps' and candles'; Yharnam's many blue
+             // designer fills of 5-7 m (the moon's glow on walls) share the lamp's hue but are
+             // smooth lights (model 0): without this test they were raised too, popping up bright.
+-            if (kind != 2 && checkpoint[size_t(&g - s.seg_lights.data())]) {
+-                const float R = l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f;
+-                {
+-                    // On top of the floor (BB_RT_FILL_LAMP_MIN) where it raised the lamp already.
+-                    lantern = std::max(lantern, 1.0f) * s.checkpoint_gain;
+-                    const float* iv = f.inv_view;
+-                    std::array<float, 3> w;
+-                    for (int k = 0; k < 3; ++k)
+-                        w[k] = iv[k * 4] * l.pos_k[0] + iv[k * 4 + 1] * l.pos_k[1] + iv[k * 4 + 2] * l.pos_k[2] + iv[k * 4 + 3];
+-                    bool seen = false;
+-                    for (const auto& c : s.checkpoint_logged) {
+-                        const float dx = c[0] - w[0], dy = c[1] - w[1], dz = c[2] - w[2];
+-                        if (dx * dx + dy * dy + dz * dz < 4.0f) seen = true;
++            // BB_RT_CHECKPOINT_GAIN. The lamp's glow comes into the light lists only near it: a lamp
++            // once found stays one (a lamp-model light within 1 m of where it was found), and its
++            // gain fades in instead of switching on.
++            if (kind != 2 && s.checkpoint_gain > 1.0f && !g.spot) {
++                const float* iv = f.inv_view;
++                std::array<float, 3> w;
++                for (int k = 0; k < 3; ++k)
++                    w[k] = iv[k * 4] * l.pos_k[0] + iv[k * 4 + 1] * l.pos_k[1] + iv[k * 4 + 2] * l.pos_k[2] + iv[k * 4 + 3];
++                int known = -1;
++                for (size_t c = 0; c < s.checkpoint_lamps.size(); ++c) {
++                    const auto& cw = s.checkpoint_lamps[c].w;
++                    const float dx = cw[0] - w[0], dy = cw[1] - w[1], dz = cw[2] - w[2];
++                    if (dx * dx + dy * dy + dz * dz < 1.0f) {
++                        known = int(c);
++                        break;
+                     }
+-                    if (!seen && s.checkpoint_logged.size() < 64) {
+-                        s.checkpoint_logged.push_back(w);
+-                        std::printf("Ray tracing: checkpoint lamp at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m, model %d) raised %.1fx\n",
+-                                    w[0], w[1], w[2], g.col[0], g.col[1], g.col[2], R, int(g.model), lantern);
++                }
++                const bool found = checkpoint[size_t(&g - s.seg_lights.data())] != 0;
++                if (found || (known >= 0 && g.model == 1)) {
++                    if (known < 0) {
++                        if (s.checkpoint_lamps.size() >= 256) s.checkpoint_lamps.erase(s.checkpoint_lamps.begin());
++                        s.checkpoint_lamps.push_back({w, s.frame});
++                        known = int(s.checkpoint_lamps.size()) - 1;
++                        static int told = 0;
++                        if (told++ < 64) {
++                            const float R = l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f;
++                            std::printf("Ray tracing: checkpoint lamp at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m, model %d) "
++                                        "raised %.1fx\n",
++                                        w[0], w[1], w[2], g.col[0], g.col[1], g.col[2], R, int(g.model), s.checkpoint_gain);
++                        }
+                     }
++                    const float fade = std::clamp(float(s.frame - s.checkpoint_lamps[size_t(known)].first) /
++                                                      float(s.checkpoint_fade), 0.0f, 1.0f);
++                    // On top of the floor (BB_RT_FILL_LAMP_MIN) where it raised the lamp already.
++                    lantern = std::max(lantern, 1.0f) * (1.0f + (s.checkpoint_gain - 1.0f) * fade);
+                 }
+             }
+             if (lantern > 1.0f) kind = 0;
