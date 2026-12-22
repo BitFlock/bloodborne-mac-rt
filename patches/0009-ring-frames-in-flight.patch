@@ -1,0 +1,27 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index c1438a0..9a1b992 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -2780,7 +2780,13 @@ int EnvInt(const char* name, int fallback) {
+ }
+ 
+ constexpr uint32_t Pad = 1u << 20;      // view positions before slot 0: negative slot biases
+-constexpr uint32_t Ring = 3;            // frames in flight
++// Frames in flight: a ring slot (instance descriptors, instance records, light buffer, TLAS,
++// scratch, a dynamic model's acceleration structure) is written again Ring frames later without
++// waiting for the GPU. The port lets the CPU run up to 4 frames ahead (ObjectMotion::FrameSlots;
++// the ray tracing pass ends after its last wait), so with 3 a slot was rewritten while the GPU
++// still built or traced that frame: a GPU address fault, then the GPU stuck, where frames ran
++// long (a water mirror's second scene pass). 8: room to spare.
++constexpr uint32_t Ring = 8;
+ constexpr uint32_t KeepFrames = 16;     // frames a replaced GPU object outlives its last use
+ constexpr uint32_t SamplesPerFrame = 16; // counter samples: convert, BLAS, TLAS, trace, shadows, composite
+ constexpr uint32_t SampleFrames = 256;
+@@ -3285,6 +3291,7 @@ bool Ready(void* device_handle) {
+         s.refresh_frames = std::max(1, EnvInt("BB_RT_REFRESH", 120));
+         s.refresh_tris = std::max(0, EnvInt("BB_RT_REFRESH_TRIS", 150000));
+         s.evict_frames = std::max(Ring + 2, uint32_t(EnvInt("BB_RT_EVICT", 300)));
++        std::printf("Ray tracing: %u frames in flight per ring slot, replaced GPU objects kept %u frames\n", Ring, KeepFrames);
+         // The game draws only what is in view: a pillar behind the camera casts no shadow, and the
+         // shadows on the floor change as the camera turns. Static entries drawn in BB_RT_KEEP_USES
+         // frames stay in the scene for BB_RT_KEEP frames out of view (world-anchored; a moving prop
