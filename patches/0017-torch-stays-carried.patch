@@ -1,0 +1,52 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index 6d216f0..09243ba 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -3003,7 +3003,7 @@ struct State {
+     float fx_steady = 0.35f, fx_steady_dev = 0.05f, fx_big_flicker = 0.5f, fx_big_fast = 0.5f;
+     float fx_big_gain = 1.5f, fx_bright = 2.0f, fx_sway = 0.15f, fx_fixed_sway = 0.015f;
+     float fx_candle_rmax = 3.0f, fx_lamp_rmin = 1.0f, fx_lamp_rmax = 6.0f;
+-    float fx_fire_lift = 0.5f, fx_fire_rmin = 7.0f;
++    float fx_fire_lift = 0.5f, fx_fire_rmin = 10.0f;
+     std::chrono::steady_clock::time_point fx_t0 = std::chrono::steady_clock::now();
+     float lantern_flicker = 0.01f; ///< BB_RT_FILL_FLICKER: a step over this share of the colour sum counts (0: off)
+     // BB_RT_MOTIVATED: only real sources light the scene (fills removed, the hunter's own a share).
+@@ -3452,7 +3452,7 @@ bool Ready(void* device_handle) {
+         s.fx_lamp_rmin = std::clamp(EnvFloat("BB_RT_LAMP_RMIN", 1.0f), 0.0f, 100.0f);
+         s.fx_lamp_rmax = std::clamp(EnvFloat("BB_RT_LAMP_RMAX", 6.0f), 0.0f, 100.0f);
+         s.fx_fire_lift = std::clamp(EnvFloat("BB_RT_FIRE_LIFT", 0.5f), 0.0f, 3.0f);
+-        s.fx_fire_rmin = std::clamp(EnvFloat("BB_RT_FIRE_LIFT_RMIN", 7.0f), 0.0f, 100.0f);
++        s.fx_fire_rmin = std::clamp(EnvFloat("BB_RT_FIRE_LIFT_RMIN", 10.0f), 0.0f, 100.0f);
+         std::printf("Ray tracing: flames %s (BB_RT_FLAME_FX): flicker x%.2f (steady ones %.2f), sway %.3f m "
+                     "(fixed %.3f m), big fires x%.2f, fire pits lifted %.2f m\n",
+                     s.flame_fx ? "as bloodborne-pc-path-tracing" : "as the game", s.fx_flicker, s.fx_steady,
+@@ -6020,7 +6020,8 @@ static void FlameSway(uint64_t id, double t, float amp, float* o) {
+ // flames the game keeps steady, big fires brighter, the flame's sway and a fire pit's lift.
+ // Not ported: the enclosure measure the Windows version tells lamps and fire pits by; here a
+ // lamp is a still light of 1-6 m no brighter than a lantern (BB_RT_EMITTER_BRIGHT), and a fire
+-// pit a still fire brighter than that with a range of BB_RT_FIRE_LIFT_RMIN (7 m) or more.
++// pit a still fire brighter than that with a range of BB_RT_FIRE_LIFT_RMIN (10 m: the hand torch
++// and wall torches reach 8.5 m) or more.
+ static void FlameEffects(State& s, State::LanternTrack& t, const GpuLight& l, const GameLight& g, bool carried,
+                          float sum, FlameFx& fx) {
+     const float R = l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f;
+@@ -6138,10 +6139,18 @@ float LanternScale(State& s, const Frame& f, const GpuLight& l, const GameLight&
+     // track). Never raised: the floor is for fixtures. (bloodborne-pc-path-tracing tells the held
+     // torch by its fire effect; the floor of 2 stayed under the torch's own light, higher ones
+     // did not.)
++    // A torch held still: its flicker past the colour match starts a new track, which never
++    // moved. Within 1 m of a carried track seen in the last 2 s, with a similar colour, it takes
++    // over that track's carried latch (otherwise it became a still fire after a moment: fire
++    // lift and fixture sway moved its light and the shadows turned).
+     bool carried = t->mobile;
+     for (const auto& c : s.lantern_tracks) {
+         if (carried) break;
+-        if (&c != t && c.mobile && c.last + 2 >= s.frame && dist2(c.w, w) <= 1.0f) carried = true;
++        if (&c != t && c.mobile && c.last + 120 >= s.frame && dist2(c.w, w) <= 1.0f &&
++            std::fabs(c.sum - sum) <= 0.3f * std::max(c.sum, sum)) {
++            carried = true;
++            t->mobile = true;
++        }
+     }
+     const bool emitter = t->warm || t->flickers;
+     const char* why = t->warm ? "warm hue" : "flickers";
