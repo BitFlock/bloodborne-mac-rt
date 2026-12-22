@@ -1,0 +1,60 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index 979ea75..03617d6 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -2949,6 +2949,12 @@ struct State {
+     // BB_RT_LANTERN_GAIN: a further factor for the raised lights with the lantern hue only (green
+     // >= 0.7 x red, blue <= 0.4 x red: the checkpoint and wall lanterns), not the other lamps.
+     float lantern_gain = 1.0f;
++    // BB_RT_CHECKPOINT_GAIN: the checkpoint lamp's own light (cool blue-white, 0.961 1.398 2.600,
++    // 6 m, a point light) raised by this factor and made a real source: its light and shadows
++    // show. The game draws it as a fill; the lantern rules above never take it (it is not
++    // flame-coloured). 1: off.
++    float checkpoint_gain = 1.0f;
++    std::vector<std::array<float, 3>> checkpoint_logged;
+     // A flame-coloured light across frames (bloodborne-pc-path-tracing's fill_vis entry and
+     // DirectTrack): where it was first and last seen, its colour sum, and what it latched.
+     struct LanternTrack {
+@@ -3395,6 +3401,10 @@ bool Ready(void* device_handle) {
+         s.lantern_min = std::clamp(EnvFloat("BB_RT_FILL_LAMP_MIN", 2.0f), 0.0f, 100.0f);
+         s.lantern_flicker = std::clamp(EnvFloat("BB_RT_FILL_FLICKER", 0.01f), 0.0f, 1.0f);
+         s.lantern_gain = std::clamp(EnvFloat("BB_RT_LANTERN_GAIN", 1.0f), 0.0f, 100.0f);
++        s.checkpoint_gain = std::clamp(EnvFloat("BB_RT_CHECKPOINT_GAIN", 1.0f), 1.0f, 100.0f);
++        if (s.checkpoint_gain > 1.0f)
++            std::printf("Ray tracing: checkpoint lamps %.2fx brighter, real sources (BB_RT_CHECKPOINT_GAIN)\n",
++                        s.checkpoint_gain);
+         if (s.lantern_gain != 1.0f)
+             std::printf("Ray tracing: checkpoint and wall lanterns %.2fx brighter again (BB_RT_LANTERN_GAIN)\n",
+                         s.lantern_gain);
+@@ -6101,7 +6111,30 @@ bool EndLights(const Frame& f, std::string& error) {
+             l.pos_k[3] = float(1.0 / (r2 * scale * scale));
+             int kind = LightKind(s, f, l, g);
+             // BB_RT_FILL_LAMP_MIN: a dim lantern raised to lamp brightness, a real source.
+-            const float lantern = kind != 2 ? LanternScale(s, f, l, g) : 1.0f;
++            float lantern = kind != 2 ? LanternScale(s, f, l, g) : 1.0f;
++            // BB_RT_CHECKPOINT_GAIN: the checkpoint lamp's blue-white light (its colour's ratios
++            // and its 6 m range; not a spot).
++            if (lantern <= 1.0f && kind != 2 && s.checkpoint_gain > 1.0f && !g.spot && g.col[0] > 0.0f) {
++                const float gr = g.col[1] / g.col[0], br = g.col[2] / g.col[0];
++                const float R = l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f;
++                if (gr >= 1.3f && gr <= 1.6f && br >= 2.4f && br <= 3.0f && R >= 4.5f && R <= 7.5f) {
++                    lantern = s.checkpoint_gain;
++                    const float* iv = f.inv_view;
++                    std::array<float, 3> w;
++                    for (int k = 0; k < 3; ++k)
++                        w[k] = iv[k * 4] * l.pos_k[0] + iv[k * 4 + 1] * l.pos_k[1] + iv[k * 4 + 2] * l.pos_k[2] + iv[k * 4 + 3];
++                    bool seen = false;
++                    for (const auto& c : s.checkpoint_logged) {
++                        const float dx = c[0] - w[0], dy = c[1] - w[1], dz = c[2] - w[2];
++                        if (dx * dx + dy * dy + dz * dz < 4.0f) seen = true;
++                    }
++                    if (!seen && s.checkpoint_logged.size() < 64) {
++                        s.checkpoint_logged.push_back(w);
++                        std::printf("Ray tracing: checkpoint lamp at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m) raised %.1fx\n",
++                                    w[0], w[1], w[2], g.col[0], g.col[1], g.col[2], R, lantern);
++                    }
++                }
++            }
+             if (lantern > 1.0f) {
+                 kind = 0;
+                 for (int k = 0; k < 3; ++k) l.col[k] *= lantern;
