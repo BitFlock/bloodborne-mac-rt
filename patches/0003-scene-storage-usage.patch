@@ -1,0 +1,25 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
+index 6542cc9..960866c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
+@@ -1232,6 +1232,20 @@ void TemporalUpscaler::Run() {
+     }
+     auto& color = texture_cache.GetImage(scene_color);
+     auto& depth = texture_cache.GetImage(camera_motion.Depth());
++    // The merge below (and the ray tracer before the upscaler) write the scene color as a
++    // storage image. With lazy usages (BB_LAZY_TEXTURE_USAGE) its backing is made without
++    // storage until a storage view asks for it, and nothing here asked: on Metal its texture had
++    // no ShaderWrite usage (0x5), and the writes came out NaN in every pixel (M4 Max, macOS
++    // 27.3; a black picture at Native AA). Upgrade it once, as a storage view would.
++    if (color.allowed_storage &&
++        !VideoCore::Backend::Has(color.backing->desc.usage, VideoCore::Backend::ImageUse::Storage)) {
++        runtime.UpgradeUsage(&color);
++        static int told = 0;
++        if (told++ < 4) {
++            std::printf("Upscaler: scene color %ux%u given storage usage (lazy usages: it had none)\n",
++                        color.info.size.width, color.info.size.height);
++        }
++    }
+     const u32 ow = color.info.size.width, oh = color.info.size.height;
+     const bool reduced = ReducedScene(color) && scene_targets.EligibleScene(depth);
+     const u32 w = reduced ? scene_targets.Size().width : ow;
