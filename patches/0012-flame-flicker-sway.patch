@@ -1,0 +1,284 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index 03617d6..abc9046 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -1414,7 +1414,7 @@ fragment CompOut rt_lcomp_fs(float4 pos [[position]], float4 c0 [[color(0)]], fl
+             float3 ed = float3(0.0f), es = float3(0.0f);
+             for (uint j = 0; j < count; ++j) {
+                 device const GpuLight& l = lights[tiles[t * TileWords + 1 + j]];
+-                if (!(l.lamp.x > 1.001f)) continue;
++                if (!(l.lamp.x > 0.0f) || abs(l.lamp.x - 1.0f) < 0.001f) continue; // raised or flickered
+                 const float extra = 1.0f - 1.0f / l.lamp.x;
+                 float3 ld;
+                 float dist;
+@@ -2791,6 +2791,12 @@ constexpr uint32_t KeepFrames = 16;     // frames a replaced GPU object outlives
+ constexpr uint32_t SamplesPerFrame = 16; // counter samples: convert, BLAS, TLAS, trace, shadows, composite
+ constexpr uint32_t SampleFrames = 256;
+ 
++/// BB_RT_FLAME_FX: a flame light's brightness factor and world offset (m) this frame.
++struct FlameFxState {
++    float k = 1.0f;
++    float o[3] = {0.0f, 0.0f, 0.0f};
++};
++
+ struct State {
+     std::mutex mutex;
+     bool tried = false, ok = false;
+@@ -2972,8 +2978,26 @@ struct State {
+         int flick_sign;
+         uint32_t flick_turns;
+         bool flickers;
++        uint64_t id; ///< seeds its flame noise and sway (BB_RT_FLAME_FX)
++        uint32_t fx_frame; ///< the frame its effects were made (the second light pass reuses them)
++        FlameFxState fx;   ///< this frame's
++        // Rt::FlickerState: the colour sum's slow running mean, its smoothed value, and how much
++        // the game itself flickers it (running mean of |sum / mean - 1|).
++        float fl_mean, fl_slow, fl_dev;
+     };
+     std::vector<LanternTrack> lantern_tracks;
++    uint64_t lantern_next_id = 1;
++    // BB_RT_FLAME_FX (bloodborne-pc-path-tracing's emitter pass): flicker, sway, fire lift and
++    // the big fires' gain for flame lights (warm or flickering, their fixtures' lights, carried
++    // flames). The Windows defaults; see the settings where they are read.
++    int flame_fx = 1;
++    int raise_carried = 1; ///< BB_RT_RAISE_CARRIED: carried flames (the hand torch) raised by the floor too
++    float fx_flicker = 2.5f, fx_flicker_avg = 0.02f, fx_flicker_smooth = 0.1f;
++    float fx_steady = 0.35f, fx_steady_dev = 0.05f, fx_big_flicker = 0.5f, fx_big_fast = 0.5f;
++    float fx_big_gain = 1.5f, fx_bright = 2.0f, fx_sway = 0.15f, fx_fixed_sway = 0.015f;
++    float fx_candle_rmax = 3.0f, fx_lamp_rmin = 1.0f, fx_lamp_rmax = 6.0f;
++    float fx_fire_lift = 0.5f, fx_fire_rmin = 7.0f;
++    std::chrono::steady_clock::time_point fx_t0 = std::chrono::steady_clock::now();
+     float lantern_flicker = 0.01f; ///< BB_RT_FILL_FLICKER: a step over this share of the colour sum counts (0: off)
+     // BB_RT_MOTIVATED: only real sources light the scene (fills removed, the hunter's own a share).
+     int motivated = 1;
+@@ -3402,6 +3426,29 @@ bool Ready(void* device_handle) {
+         s.lantern_flicker = std::clamp(EnvFloat("BB_RT_FILL_FLICKER", 0.01f), 0.0f, 1.0f);
+         s.lantern_gain = std::clamp(EnvFloat("BB_RT_LANTERN_GAIN", 1.0f), 0.0f, 100.0f);
+         s.checkpoint_gain = std::clamp(EnvFloat("BB_RT_CHECKPOINT_GAIN", 1.0f), 1.0f, 100.0f);
++        // BB_RT_FLAME_FX: bloodborne-pc-path-tracing's flame handling (its BB_RT_EMITTER_* values).
++        s.flame_fx = EnvInt("BB_RT_FLAME_FX", 1);
++        s.raise_carried = EnvInt("BB_RT_RAISE_CARRIED", 1);
++        s.fx_flicker = std::clamp(EnvFloat("BB_RT_EMITTER_FLICKER", 2.5f), 0.0f, 8.0f);
++        s.fx_flicker_avg = std::clamp(EnvFloat("BB_RT_EMITTER_FLICKER_AVG", 0.02f), 0.001f, 1.0f);
++        s.fx_flicker_smooth = std::clamp(EnvFloat("BB_RT_EMITTER_FLICKER_SMOOTH", 0.1f), 0.01f, 1.0f);
++        s.fx_steady = std::clamp(EnvFloat("BB_RT_EMITTER_STEADY_FLICKER", 0.35f), 0.0f, 1.0f);
++        s.fx_steady_dev = std::clamp(EnvFloat("BB_RT_EMITTER_STEADY_DEV", 0.05f), 0.0f, 1.0f);
++        s.fx_big_flicker = std::clamp(EnvFloat("BB_RT_EMITTER_BIG_FLICKER", 0.5f), 0.0f, 4.0f);
++        s.fx_big_fast = std::clamp(EnvFloat("BB_RT_EMITTER_BIG_FAST", 0.5f), 0.0f, 4.0f);
++        s.fx_big_gain = std::clamp(EnvFloat("BB_RT_EMITTER_BIG_GAIN", 1.5f), 0.0f, 8.0f);
++        s.fx_bright = std::clamp(EnvFloat("BB_RT_EMITTER_BRIGHT", 2.0f), 0.0f, 100.0f);
++        s.fx_sway = std::clamp(EnvFloat("BB_RT_EMITTER_SWAY", 0.15f), 0.0f, 0.5f);
++        s.fx_fixed_sway = std::clamp(EnvFloat("BB_RT_FIXED_SWAY", 0.015f), 0.0f, 0.5f);
++        s.fx_candle_rmax = std::clamp(EnvFloat("BB_RT_CANDLE_RMAX", 3.0f), 0.0f, 100.0f);
++        s.fx_lamp_rmin = std::clamp(EnvFloat("BB_RT_LAMP_RMIN", 1.0f), 0.0f, 100.0f);
++        s.fx_lamp_rmax = std::clamp(EnvFloat("BB_RT_LAMP_RMAX", 6.0f), 0.0f, 100.0f);
++        s.fx_fire_lift = std::clamp(EnvFloat("BB_RT_FIRE_LIFT", 0.5f), 0.0f, 3.0f);
++        s.fx_fire_rmin = std::clamp(EnvFloat("BB_RT_FIRE_LIFT_RMIN", 7.0f), 0.0f, 100.0f);
++        std::printf("Ray tracing: flames %s (BB_RT_FLAME_FX): flicker x%.2f (steady ones %.2f), sway %.3f m "
++                    "(fixed %.3f m), big fires x%.2f, fire pits lifted %.2f m\n",
++                    s.flame_fx ? "as bloodborne-pc-path-tracing" : "as the game", s.fx_flicker, s.fx_steady,
++                    s.fx_sway, s.fx_fixed_sway, s.fx_big_gain, s.fx_fire_lift);
+         if (s.checkpoint_gain > 1.0f)
+             std::printf("Ray tracing: checkpoint lamps %.2fx brighter, real sources (BB_RT_CHECKPOINT_GAIN)\n",
+                         s.checkpoint_gain);
+@@ -5917,10 +5964,94 @@ static void WindowPanes(const State& s, State::WindowInfo& w) {
+ // light within 2 m of a still emitter is its fixture's own light (BB_RT_FILL_CLUSTER) and is raised
+ // too unless it is carried: within 1 m of a light that moved over 0.5 m. Not ported: the enclosure
+ // measure and the held-torch test by the fire effect (the hand torch is brighter than the floor).
+-float LanternScale(State& s, const Frame& f, const GpuLight& l, const GameLight& g) {
++using FlameFx = FlameFxState;
++
++// bloodborne-pc-path-tracing's Rt::FlameNoise: smooth irregular noise in [-1, 1] from three
++// incommensurate sines (0.25-1.6 Hz), phases and rates from the light's id.
++static float FlameNoise(uint64_t id, double t) {
++    uint64_t h = (id + 0x51ED27ull) * 0xD6E8FEB86659FD93ull;
++    const auto next = [&] {
++        h ^= h >> 31;
++        h *= 0xBF58476D1CE4E5B9ull;
++        h ^= h >> 29;
++        return float(h & 0xFFFFFF) / float(0x1000000);
++    };
++    constexpr float TwoPi = 6.28318531f;
++    constexpr float lo[3] = {0.25f, 0.6f, 1.0f}, span[3] = {0.35f, 0.4f, 0.6f}, wt[3] = {0.5f, 0.3f, 0.2f};
++    float v = 0.0f;
++    for (int k = 0; k < 3; ++k) {
++        const float fr = lo[k] + span[k] * next();
++        v += wt[k] * std::sin(float(std::fmod(t * fr, 1.0)) * TwoPi + TwoPi * next());
++    }
++    return v;
++}
++
++// bloodborne-pc-path-tracing's Rt::FlameSway: a smooth wander (m) per light, two sines per axis
++// (0.4-1.3 Hz), vertical half as wide.
++static void FlameSway(uint64_t id, double t, float amp, float* o) {
++    if (!(amp > 0.0f)) return;
++    uint64_t h = id * 0x9E3779B97F4A7C15ull;
++    const auto next = [&] {
++        h ^= h >> 31;
++        h *= 0xBF58476D1CE4E5B9ull;
++        h ^= h >> 29;
++        return float(h & 0xFFFFFF) / float(0x1000000);
++    };
++    constexpr float TwoPi = 6.28318531f;
++    for (int a = 0; a < 3; ++a) {
++        const float f1 = 0.4f + 0.5f * next(), f2 = 0.8f + 0.5f * next();
++        const float p1 = TwoPi * next(), p2 = TwoPi * next();
++        const float v = 0.6f * std::sin(float(std::fmod(t * f1, 1.0)) * TwoPi + p1) +
++                        0.4f * std::sin(float(std::fmod(t * f2, 1.0)) * TwoPi + p2);
++        o[a] += amp * v * (a == 1 ? 0.5f : 1.0f);
++    }
++}
++
++// The emitter pass of bloodborne-pc-path-tracing for one flame light (its track `t`), once a
++// frame: the game's flicker smoothed and amplified (Rt::FlickerScale), a flicker of our own for
++// flames the game keeps steady, big fires brighter, the flame's sway and a fire pit's lift.
++// Not ported: the enclosure measure the Windows version tells lamps and fire pits by; here a
++// lamp is a still light of 1-6 m no brighter than a lantern (BB_RT_EMITTER_BRIGHT), and a fire
++// pit a still fire brighter than that with a range of BB_RT_FIRE_LIFT_RMIN (7 m) or more.
++static void FlameEffects(State& s, State::LanternTrack& t, const GpuLight& l, const GameLight& g, bool carried,
++                         float sum, FlameFx& fx) {
++    const float R = l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f;
++    const float peak = std::max({g.col[0], g.col[1], g.col[2]});
++    const bool lamp = !carried && R >= s.fx_lamp_rmin && R <= s.fx_lamp_rmax && peak <= s.fx_bright;
++    const bool candle = !lamp && !carried && R <= s.fx_candle_rmax;
++    float grow = 1.0f;
++    if (!lamp && !candle && s.fx_bright > 0.0f) grow = std::sqrt(std::max(peak / s.fx_bright, 1.0f));
++    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - s.fx_t0).count();
++    // Rt::FlickerScale on the colour sum.
++    float k = 1.0f;
++    if (sum > 0.0f && std::isfinite(sum)) {
++        if (t.fl_mean > 0.0f) {
++            t.fl_mean += s.fx_flicker_avg * (sum - t.fl_mean);
++            t.fl_slow += s.fx_flicker_smooth * (sum - t.fl_slow);
++            t.fl_dev += s.fx_flicker_avg * (std::fabs(sum / t.fl_mean - 1.0f) - t.fl_dev);
++        } else {
++            t.fl_mean = t.fl_slow = sum;
++        }
++        k = std::clamp(1.0f + s.fx_flicker * (t.fl_slow / t.fl_mean - 1.0f), 0.25f, 2.5f) * t.fl_mean / sum;
++    }
++    if (t.fl_dev < s.fx_steady_dev && s.fx_steady > 0.0f) {
++        float noise = FlameNoise(t.id, secs);
++        if (grow > 1.0f) noise += s.fx_big_fast * FlameNoise(t.id ^ 0x9E3779B97F4A7C15ull, secs * 3.0);
++        k *= std::exp(s.fx_steady * std::pow(grow, s.fx_big_flicker) * noise);
++    }
++    if (grow > 1.0f) k *= s.fx_big_gain;
++    fx.k = k;
++    if (!lamp) {
++        const float amp = carried ? s.fx_sway * std::clamp(R / 8.5f, 0.2f, 1.0f) : s.fx_fixed_sway + s.fx_sway * (grow - 1.0f);
++        FlameSway(t.id, secs, amp, fx.o);
++    }
++    if (!lamp && !carried && grow > 1.0f && R >= s.fx_fire_rmin) fx.o[1] += s.fx_fire_lift;
++}
++
++float LanternScale(State& s, const Frame& f, const GpuLight& l, const GameLight& g, FlameFx* fx) {
+     const float r = g.col[0], gr = g.col[1], b = g.col[2];
+     const float sum = r + gr + b;
+-    if (!(s.lantern_min > 0.0f) || !(sum > 0.0f) || r <= b) return 1.0f;
++    if ((!(s.lantern_min > 0.0f) && !s.flame_fx) || !(sum > 0.0f) || r <= b) return 1.0f;
+     const bool flame = r > 0.0f && gr <= 0.9f * r;
+     if (!flame) return 1.0f;
+     const bool warm = (r >= 1.0f && b < 0.6f * r && (b >= 0.4f * r || r > 3.0f)) ||
+@@ -5966,6 +6097,7 @@ float LanternScale(State& s, const Frame& f, const GpuLight& l, const GameLight&
+         n.last = s.frame - 1;
+         n.flick_last = -1.0f;
+         n.sum = sum;
++        n.id = s.lantern_next_id++;
+         s.lantern_tracks.push_back(n);
+         t = &s.lantern_tracks.back();
+     }
+@@ -5989,12 +6121,21 @@ float LanternScale(State& s, const Frame& f, const GpuLight& l, const GameLight&
+         t->last = s.frame;
+     }
+     if (warm) t->warm = true;
+-    if (sum >= s.lantern_min) return 1.0f; // tracked (it may be carried), nothing to raise
++    // Carried (the hunter's torch, an enemy's): it moved over 0.5 m from where it was first seen,
++    // or it is within 1 m of a light that did (a flicker past the colour match starts a new
++    // track). Never raised: the floor is for fixtures. (bloodborne-pc-path-tracing tells the held
++    // torch by its fire effect; the floor of 2 stayed under the torch's own light, higher ones
++    // did not.)
++    bool carried = t->mobile;
++    for (const auto& c : s.lantern_tracks) {
++        if (carried) break;
++        if (&c != t && c.mobile && c.last + 2 >= s.frame && dist2(c.w, w) <= 1.0f) carried = true;
++    }
+     const bool emitter = t->warm || t->flickers;
+     const char* why = t->warm ? "warm hue" : "flickers";
+-    if (!emitter) {
+-        // Its fixture's own light: within 2 m of a still emitter, and not carried.
+-        bool cluster = false;
++    // Its fixture's own light: within 2 m of a still emitter, and not carried.
++    bool cluster = false;
++    if (!emitter && !carried) {
+         for (const auto& c : s.lantern_tracks) {
+             if (&c == t || c.mobile || !(c.warm || c.flickers) || c.last + 2 < s.frame) continue;
+             if (dist2(c.w, w) <= 2.0f * 2.0f) {
+@@ -6002,12 +6143,21 @@ float LanternScale(State& s, const Frame& f, const GpuLight& l, const GameLight&
+                 break;
+             }
+         }
+-        if (!cluster) return 1.0f;
+-        for (const auto& c : s.lantern_tracks) {
+-            if (c.mobile && c.last + 2 >= s.frame && dist2(c.w, w) <= 1.0f) return 1.0f;
+-        }
+-        why = "next to a lamp";
+     }
++    // BB_RT_FLAME_FX: every flame light (the Windows version's emitters: warm or flickering,
++    // a fixture's own light, a carried flame), once a frame.
++    if (fx && s.flame_fx && (emitter || cluster || carried) && t->fx_frame != s.frame) {
++        t->fx_frame = s.frame;
++        FlameEffects(s, *t, l, g, carried, sum, t->fx);
++    }
++    if (fx && s.flame_fx && (emitter || cluster || carried)) *fx = t->fx;
++    // BB_RT_RAISE_CARRIED=0: carried flames are never raised (the Windows version's floor is for
++    // fixtures). 1 (default): raised like the rest, a brighter hand torch.
++    if (carried && !s.raise_carried) return 1.0f;
++    if (!(s.lantern_min > 0.0f)) return 1.0f; // BB_RT_FILL_LAMP_MIN=0: no floor (the effects stay)
++    if (sum >= s.lantern_min) return 1.0f;   // tracked, nothing to raise
++    if (!emitter && !cluster) return 1.0f;
++    if (!emitter) why = "next to a lamp";
+     // The checkpoint and wall lanterns: the lantern hue at any brightness.
+     const bool lantern_hue = gr >= 0.7f * r && b <= 0.4f * r;
+     const float full = s.lantern_min / sum * (lantern_hue ? s.lantern_gain : 1.0f);
+@@ -6111,7 +6261,8 @@ bool EndLights(const Frame& f, std::string& error) {
+             l.pos_k[3] = float(1.0 / (r2 * scale * scale));
+             int kind = LightKind(s, f, l, g);
+             // BB_RT_FILL_LAMP_MIN: a dim lantern raised to lamp brightness, a real source.
+-            float lantern = kind != 2 ? LanternScale(s, f, l, g) : 1.0f;
++            FlameFx flame;
++            float lantern = kind != 2 ? LanternScale(s, f, l, g, &flame) : 1.0f;
+             // BB_RT_CHECKPOINT_GAIN: the checkpoint lamp's blue-white light (its colour's ratios
+             // and its 6 m range; not a spot).
+             if (lantern <= 1.0f && kind != 2 && s.checkpoint_gain > 1.0f && !g.spot && g.col[0] > 0.0f) {
+@@ -6135,13 +6286,18 @@ bool EndLights(const Frame& f, std::string& error) {
+                     }
+                 }
+             }
+-            if (lantern > 1.0f) {
+-                kind = 0;
+-                for (int k = 0; k < 3; ++k) l.col[k] *= lantern;
++            if (lantern > 1.0f) kind = 0;
++            // BB_RT_FLAME_FX: the flame's flicker on its (raised) colour, its sway and lift moving
++            // the light (world offset into view space). With the game's own lighting (LOOK=0) the
++            // composite adds or takes away the difference (lamp.x below or above 1).
++            const float lit = lantern * flame.k;
++            for (int k = 0; k < 3; ++k) l.col[k] *= lit;
++            for (int k = 0; k < 3; ++k) {
++                l.pos_k[k] += f.view[k * 4] * flame.o[0] + f.view[k * 4 + 1] * flame.o[1] + f.view[k * 4 + 2] * flame.o[2];
+             }
+-            l.lamp[0] = lantern;
++            l.lamp[0] = lit;
+             l.col[3] = (g.model == 1 ? 1.0f : 0.0f) + 0.1f * float(kind);
+-            for (int k = 0; k < 3; ++k) l.spec[k] = g.spec[k] * lantern;
++            for (int k = 0; k < 3; ++k) l.spec[k] = g.spec[k] * lit;
+             l.spec[3] = g.power;
+             l.phys[2] = l.pos_k[3]; // the game's range
+             if (direct && kind == 0) {
+@@ -6432,7 +6588,7 @@ bool EndLights(const Frame& f, std::string& error) {
+         L.has_gnormal = direct ? (s.compare ? 2u : 1u) : 0u;
+         {
+             uint32_t lamps = 0;
+-            for (const GpuLight& gl : lights) lamps += gl.lamp[0] > 1.001f ? 1u : 0u;
++            for (const GpuLight& gl : lights) lamps += gl.lamp[0] > 0.0f && std::fabs(gl.lamp[0] - 1.0f) > 0.001f ? 1u : 0u;
+             L.lamps = direct || s.seg_lights.empty() ? 0u : lamps;
+             L.lamp_gb = L.lamps != 0 && s.gbuf[0] && s.gbuf[1] && s.set_ids && s.gbuf[0].width == depth.width &&
+                                 s.gbuf[0].height == depth.height && s.gbuf[1].width == depth.width &&
