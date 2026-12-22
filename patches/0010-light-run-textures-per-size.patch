@@ -1,0 +1,171 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index 9a1b992..c3bf814 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -2893,6 +2893,17 @@ struct State {
+     /// one dropped at once was freed under work still queued or running (a GPU address fault, then
+     /// the GPU stuck: a frame whose light runs outgrew the light buffer replaced it mid-frame).
+     std::vector<std::pair<uint32_t, id>> graveyard;
++    /// Textures sized by the light run (BB_RT's per-run work at the pass's resolution): a water
++    /// mirror's second scene pass at half size alternated with the full one every frame, and each
++    /// switch made new textures and dropped the ones the other run's queued work still used. One
++    /// set per size (up to 4), its own history flag.
++    struct SizedTex {
++        uint64_t key;
++        id<MTLTexture> tex;
++        uint32_t used;
++    };
++    std::vector<SizedTex> sized[12];
++    std::unordered_map<uint64_t, bool> ratio_hist, refl_hist;
+     std::vector<std::pair<uint32_t, id<MTLBuffer>>> retired_uvs;
+     id<MTLComputePipelineState> p_uvgather;
+     id<MTLBuffer> inst_recs[Ring], tex_table[Ring];
+@@ -3161,6 +3172,37 @@ static void Bury(State& s, id object) {
+     if (object) s.graveyard.emplace_back(s.frame, object);
+ }
+ 
++enum : int { kTexRatio0 = 0, kTexRatio1, kTexMoonOwn, kTexMoonlit, kTexRefl0, kTexRefl1, kTexBefore0,
++             kTexBefore1, kTexMid0, kTexMid1 };
++
++/// The slot's texture of this format and size (State::sized): kept, not remade, when the light
++/// runs of a frame differ in size; the one used longest ago goes (kept alive) past 4 sizes.
++static id<MTLTexture> Sized(State& s, int slot, MTLPixelFormat format, NSUInteger w, NSUInteger h,
++                            MTLTextureUsage usage) {
++    const uint64_t key = (uint64_t(format) << 48) ^ (uint64_t(w) << 24) ^ uint64_t(h) ^ (uint64_t(usage) << 60);
++    auto& v = s.sized[slot];
++    for (auto& e : v) {
++        if (e.key == key) {
++            e.used = s.frame;
++            return e.tex;
++        }
++    }
++    if (v.size() >= 4) {
++        auto old = std::min_element(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.used < b.used; });
++        Bury(s, old->tex);
++        v.erase(old);
++    }
++    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
++                                                                                 width:w
++                                                                                height:h
++                                                                             mipmapped:NO];
++    d.usage = usage;
++    d.storageMode = MTLStorageModePrivate;
++    id<MTLTexture> t = [s.device newTextureWithDescriptor:d];
++    if (t) v.push_back({key, t, s.frame});
++    return t;
++}
++
+ id<MTLComputePipelineState> Pipeline(id<MTLLibrary> lib, NSString* name) {
+     NSError* error = nil;
+     id<MTLFunction> fn = [lib newFunctionWithName:name];
+@@ -4358,6 +4400,8 @@ bool Encode(const Frame& f, std::string& error) {
+         s.history_valid = false;
+         s.ratio_history = false;
+         s.refl_history = false;
++        s.ratio_hist.clear();
++        s.refl_hist.clear();
+         s.prev_scene_valid = false;
+         s.fog_history = false;
+         s.ae_valid = false;
+@@ -5460,21 +5504,10 @@ bool BeginLights(void* command_buffer, void* diffuse, void* specular, std::strin
+         }
+         for (int i = 0; i < 2; ++i) {
+             id<MTLTexture> t = targets[i];
+-            if (!s.before[i] || s.before[i].width != t.width || s.before[i].height != t.height ||
+-                s.before[i].pixelFormat != t.pixelFormat) {
+-                MTLTextureDescriptor* d =
+-                    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat
+-                                                                       width:t.width
+-                                                                      height:t.height
+-                                                                   mipmapped:NO];
+-                d.usage = MTLTextureUsageShaderRead;
+-                d.storageMode = MTLStorageModePrivate;
+-                Bury(s, s.before[i]);
+-                s.before[i] = [s.device newTextureWithDescriptor:d];
+-                if (!s.before[i]) {
+-                    error = "no memory for the light copies";
+-                    return false;
+-                }
++            s.before[i] = Sized(s, kTexBefore0 + i, t.pixelFormat, t.width, t.height, MTLTextureUsageShaderRead);
++            if (!s.before[i]) {
++                error = "no memory for the light copies";
++                return false;
+             }
+         }
+         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+@@ -5602,19 +5635,8 @@ bool BeginLocalLights(void* command_buffer, std::string& error) {
+         }
+         for (int i = 0; i < 2; ++i) {
+             id<MTLTexture> t = targets[i];
+-            if (!s.mid[i] || s.mid[i].width != t.width || s.mid[i].height != t.height ||
+-                s.mid[i].pixelFormat != t.pixelFormat) {
+-                MTLTextureDescriptor* d =
+-                    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat
+-                                                                       width:t.width
+-                                                                      height:t.height
+-                                                                   mipmapped:NO];
+-                d.usage = MTLTextureUsageShaderRead;
+-                d.storageMode = MTLStorageModePrivate;
+-                Bury(s, s.mid[i]);
+-                s.mid[i] = [s.device newTextureWithDescriptor:d];
+-                if (!s.mid[i]) return false;
+-            }
++            s.mid[i] = Sized(s, kTexMid0 + i, t.pixelFormat, t.width, t.height, MTLTextureUsageShaderRead);
++            if (!s.mid[i]) return false;
+         }
+         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+         blit.label = @"bbnr rt lights after the moon";
+@@ -6337,18 +6359,14 @@ bool EndLights(const Frame& f, std::string& error) {
+         const uint32_t w = uint32_t(depth.width), h = uint32_t(depth.height);
+         const uint32_t rw = (w + s.shadow_scale - 1) / s.shadow_scale;
+         const uint32_t rh = (h + s.shadow_scale - 1) / s.shadow_scale;
+-        if (!s.ratios[0] || s.ratios[0].width != rw || s.ratios[0].height != rh) {
+-            for (auto& t : s.ratios) t = NewTexture(s.device, MTLPixelFormatRGBA32Float, rw, rh);
+-            s.ratio_history = false;
+-        }
++        // Per size (State::sized): a frame's light runs may differ in size.
++        const uint64_t size_key = (uint64_t(rw) << 32) | rh;
++        for (int i = 0; i < 2; ++i) s.ratios[i] = Sized(s, kTexRatio0 + i, MTLPixelFormatRGBA32Float, rw, rh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
++        s.ratio_history = s.ratio_hist[size_key];
+         id<MTLTexture> history = s.ratios[(s.frame + 1) & 1];
+         s.ratio = s.ratios[s.frame & 1];
+-        if (!s.moon_own_tex || s.moon_own_tex.width != rw || s.moon_own_tex.height != rh) {
+-            s.moon_own_tex = NewTexture(s.device, MTLPixelFormatRGBA16Float, rw, rh);
+-        }
+-        if (!s.moonlit_tex || s.moonlit_tex.width != rw || s.moonlit_tex.height != rh) {
+-            s.moonlit_tex = NewTexture(s.device, MTLPixelFormatR16Float, rw, rh);
+-        }
++        s.moon_own_tex = Sized(s, kTexMoonOwn, MTLPixelFormatRGBA16Float, rw, rh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
++        s.moonlit_tex = Sized(s, kTexMoonlit, MTLPixelFormatR16Float, rw, rh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+         const uint32_t tiles_x = (w + TileSize - 1) / TileSize, tiles_y = (h + TileSize - 1) / TileSize;
+         const uint64_t tiles_bytes = uint64_t(tiles_x) * tiles_y * TileWords * 4;
+         if (!s.tiles || s.tiles_bytes < tiles_bytes) {
+@@ -6539,6 +6557,7 @@ bool EndLights(const Frame& f, std::string& error) {
+         s.prev_size[0] = float(w);
+         s.prev_size[1] = float(h);
+         s.ratio_history = f.camera_valid;
++        s.ratio_hist[size_key] = s.ratio_history;
+         const uint32_t base = (s.frame % SampleFrames) * SamplesPerFrame;
+         const bool timing = s.timing;
+         {
+@@ -6612,10 +6631,8 @@ bool EndLights(const Frame& f, std::string& error) {
+             [enc dispatchThreads:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+             // RT reflections (glossy pixels), at the shadows' resolution.
+             if (do_refl) {
+-                if (!s.refls[0] || s.refls[0].width != rw || s.refls[0].height != rh) {
+-                    for (auto& t : s.refls) t = NewTexture(s.device, MTLPixelFormatRGBA16Float, rw, rh);
+-                    s.refl_history = false;
+-                }
++                for (int i = 0; i < 2; ++i) s.refls[i] = Sized(s, kTexRefl0 + i, MTLPixelFormatRGBA16Float, rw, rh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
++                s.refl_history = s.refl_hist[size_key];
+                 ReflParams RP{};
+                 std::copy(f.inv_view, f.inv_view + 12, RP.inv_view);
+                 std::copy(L.prev_view, L.prev_view + 12, RP.prev_view);
+@@ -6662,6 +6679,7 @@ bool EndLights(const Frame& f, std::string& error) {
+                 [enc setBuffer:s.sky_acc offset:0 atIndex:8];
+                 [enc dispatchThreads:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                 s.refl_history = true;
++                s.refl_hist[size_key] = true;
+                 ++s.stat_refl_frames;
+             }
+             [enc endEncoding];
