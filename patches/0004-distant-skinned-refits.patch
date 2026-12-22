@@ -1,0 +1,261 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index 7e75394..5a1c711 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -95,6 +95,17 @@ static float3 moon_world(float3 dw, float sin_min, float azim = 0.0f) {
+     return float3(h.x * c, sin_min, h.y * c) * len;
+ }
+ 
++// BB_RT_DYN_NEAR / BB_RT_DYN_FAR: one view position per skinned draw, read back by the CPU a
++// few frames later for the draw's distance from the camera.
++kernel void rt_dynprobe(device const float4* view [[buffer(0)]],
++                        device const uint* index [[buffer(1)]],
++                        device float4* out [[buffer(2)]],
++                        constant uint& n [[buffer(3)]],
++                        uint i [[thread_position_in_grid]]) {
++    if (i >= n) return;
++    out[i] = view[index[i]];
++}
++
+ // The G-buffer draws' clip positions (object motion) into the frame's view space, as
+ // bloodborne-pc-path-tracing's ClipToView: (x / xs, y / ys, w).
+ kernel void rt_convert(device const float4* clip [[buffer(0)]],
+@@ -2851,6 +2862,15 @@ struct State {
+         uint64_t dyn_bytes[Ring]{};
+         uint32_t dyn_frame[Ring]{};   ///< the frame each slot was made in (refit source: the last one)
+         uint32_t dyn_tris = 0, dyn_built = 0;
++        // BB_RT_DYN_NEAR / BB_RT_DYN_FAR: the frame each slot was last placed in the scene (a slot
++        // is made again only once no frame in flight uses it), the slot holding the newest
++        // structure, the view to world of the frame it was made in (a kept structure is placed by
++        // the camera's motion since, as a static one), and the draw's last measured distance.
++        uint32_t dyn_use[Ring]{};
++        int dyn_cur = -1;
++        bool dyn_view_ok = false;
++        float dyn_inv_view[12]{};
++        float dyn_dist = -1.0f;
+         id<MTLBuffer> uvs;         ///< alpha tested: the UVs of each triangle corner (half2)
+         uint32_t uv_tris = 0;
+         // Kept in view (BB_RT_KEEP): the static instance's last state, and the frames it was drawn.
+@@ -3089,6 +3109,15 @@ struct State {
+     id<MTLCounterSampleBuffer> samples;
+     double tick_ns = 1.0;
+     // Statistics (printed every 300 frames).
++    // BB_RT_DYN_NEAR (10 m) / BB_RT_DYN_FAR (25 m): a skinned draw this far from the camera keeps
++    // its structure for 2 / 4 frames (placed by the camera's motion) instead of a refit every
++    // frame; 0: off. The distance comes from one of its view positions, read back Ring frames later.
++    float dyn_near = 10.0f, dyn_far = 25.0f;
++    id<MTLComputePipelineState> p_dynprobe;
++    id<MTLBuffer> dyn_probe_out[Ring], dyn_probe_idx[Ring];
++    uint32_t dyn_probe_cap[Ring]{};
++    std::vector<uint64_t> dyn_probe_keys[Ring];
++    uint64_t stat_dyn_reused = 0;
+     uint64_t stat_frames = 0, stat_tris = 0, stat_geoms = 0, stat_skipped = 0, stat_empty = 0;
+     double stat_cpu_ms = 0;
+     double gpu_ms[4]{};
+@@ -3187,6 +3216,7 @@ bool Ready(void* device_handle) {
+         s.p_portals = Pipeline(lib, @"rt_portals");
+         s.p_grade = Pipeline(lib, @"rt_grade");
+         s.p_dnprep = Pipeline(lib, @"rt_dnprep");
++        s.p_dynprobe = Pipeline(lib, @"rt_dynprobe"); // optional: BB_RT_DYN_NEAR / FAR off without it
+         s.sky_acc = [s.device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+         s.probe_buf = [s.device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
+         std::memset(s.probe_buf.contents, 0, 8192);
+@@ -3221,6 +3251,8 @@ bool Ready(void* device_handle) {
+         s.debug_gain = EnvFloat("BB_RT_DEBUG_GAIN", 0.15f);
+         s.blas_cache = EnvInt("BB_RT_BLAS_CACHE", 1);
+         s.dyn_rebuild = std::max(1, EnvInt("BB_RT_DYN_REBUILD", 30));
++        s.dyn_near = std::max(0.0f, EnvFloat("BB_RT_DYN_NEAR", 10.0f));
++        s.dyn_far = std::max(0.0f, EnvFloat("BB_RT_DYN_FAR", 25.0f));
+         s.skin_mask = EnvInt("BB_RT_SKIN_MASK", -1);
+         s.dyn_mask = EnvInt("BB_RT_DYN_MASK", -1);
+         s.refresh_frames = std::max(1, EnvInt("BB_RT_REFRESH", 120));
+@@ -3626,6 +3658,22 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         const uint32_t ring = s.frame % Ring;
+         uint64_t triangles = 0, skipped = 0, built_tris = 0, built_count = 0, dynamic_count = 0,
+                  refreshed = 0, misses = 0;
++        // BB_RT_DYN_NEAR / FAR: the distances measured Ring frames ago (that frame is done).
++        const bool dyn_skip = s.p_dynprobe && (s.dyn_near > 0.0f || s.dyn_far > 0.0f);
++        if (dyn_skip && s.dyn_probe_out[ring] && !s.dyn_probe_keys[ring].empty()) {
++            const float* pv = static_cast<const float*>(s.dyn_probe_out[ring].contents);
++            const auto& keys = s.dyn_probe_keys[ring];
++            for (size_t i = 0; i < keys.size(); ++i) {
++                auto it = s.cache.find(keys[i]);
++                if (it == s.cache.end()) continue;
++                const float x = pv[i * 4], y = pv[i * 4 + 1], z = pv[i * 4 + 2];
++                const float d2 = x * x + y * y + z * z;
++                it->second.dyn_dist = std::isfinite(d2) ? std::sqrt(d2) : -1.0f;
++            }
++        }
++        if (dyn_skip) s.dyn_probe_keys[ring].clear();
++        std::vector<uint64_t> probe_keys;
++        std::vector<uint32_t> probe_idx;
+         struct Build {
+             id<MTLAccelerationStructure> target;
+             MTLPrimitiveAccelerationStructureDescriptor* desc;
+@@ -3753,22 +3801,87 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                                  MTLAccelerationStructureUsageRefit;
+                     const MTLAccelerationStructureSizes sz =
+                         [s.device accelerationStructureSizesWithDescriptor:desc];
+-                    const uint32_t last = (ring + Ring - 1) % Ring;
+-                    if (!e.dyn[ring] || e.dyn_bytes[ring] < sz.accelerationStructureSize) {
+-                        retire(e.dyn[ring]);
++                    // BB_RT_DYN_NEAR / FAR: a skinned draw (drawn once) far from the camera keeps
++                    // its newest structure for 2 or 4 frames, placed by the camera's motion since
++                    // it was made, instead of a refit every frame. Its shadow lags its pose by up
++                    // to 1 or 3 frames.
++                    const bool skinned_once = dyn_skip && d.dynamic && occurrences[d.key] == 1 && f.camera_valid;
++                    if (skinned_once) {
++                        probe_keys.push_back(key);
++                        probe_idx.push_back(uint32_t(first));
++                    }
++                    const int cur = e.dyn_cur;
++                    const bool cur_ok = cur >= 0 && e.dyn[cur] && e.dyn_tris == tris && e.dyn_view_ok &&
++                                        s.frame > e.dyn_frame[cur];
++                    uint32_t period = 1;
++                    if (skinned_once && e.dyn_dist >= 0.0f) {
++                        if (s.dyn_far > 0.0f && e.dyn_dist >= s.dyn_far) {
++                            period = 4;
++                        } else if (s.dyn_near > 0.0f && e.dyn_dist >= s.dyn_near) {
++                            period = 2;
++                        }
++                    }
++                    bool keep = period > 1 && cur_ok && s.frame - e.dyn_frame[cur] < period;
++                    // The slot to make it in: one no frame in flight still places.
++                    int dst = -1;
++                    if (!keep) {
++                        for (uint32_t k = 0; k < Ring; ++k) {
++                            const uint32_t sl = (ring + k) % Ring;
++                            if (int(sl) == cur) continue;
++                            if (!e.dyn[sl] || e.dyn_use[sl] + Ring <= s.frame) {
++                                dst = int(sl);
++                                break;
++                            }
++                        }
++                        if (dst < 0) {
++                            if (skinned_once && cur_ok) {
++                                keep = true; // every other slot is still in flight
++                            } else {
++                                dst = int(ring);
++                            }
++                        }
++                    }
++                    if (keep) {
++                        Inst in{e.dyn[cur], {}};
++                        in.ps = d.ps_hash;
++                        in.key = d.key;
++                        set_alpha(in, e);
++                        // view_now * inv_view of the frame the structure was made in.
++                        const float* v = f.view;
++                        const float* w = e.dyn_inv_view;
++                        for (int r = 0; r < 3; ++r) {
++                            for (int c = 0; c < 4; ++c) {
++                                float sum = c == 3 ? v[r * 4 + 3] : 0.0f;
++                                for (int q = 0; q < 3; ++q) sum += v[r * 4 + q] * w[q * 4 + c];
++                                in.t[r * 4 + c] = sum;
++                            }
++                        }
++                        e.dyn_use[cur] = s.frame;
++                        ++dynamic_count;
++                        ++s.stat_dyn_reused;
++                        ++s.stat_skinned;
++                        s.dyn_blas_now.insert((__bridge void*)e.dyn[cur]);
++                        if (s.skin_mask >= 0) in.mask = uint32_t(s.skin_mask);
++                        insts.push_back(in);
++                        continue;
++                    }
++                    if (!e.dyn[dst] || e.dyn_bytes[dst] < sz.accelerationStructureSize) {
++                        retire(e.dyn[dst]);
+                         const uint64_t bytes = sz.accelerationStructureSize + sz.accelerationStructureSize / 4;
+-                        e.dyn[ring] = new_blas(bytes);
+-                        e.dyn_bytes[ring] = e.dyn[ring] ? bytes : 0;
++                        e.dyn[dst] = new_blas(bytes);
++                        e.dyn_bytes[dst] = e.dyn[dst] ? bytes : 0;
++                        if (cur == dst) e.dyn_cur = -1;
+                     }
+-                    if (!e.dyn[ring]) {
++                    if (!e.dyn[dst]) {
+                         ++skipped;
+                         continue;
+                     }
+-                    const bool refit = e.dyn[last] && e.dyn_frame[last] + 1 == s.frame &&
+-                                       e.dyn_tris == tris &&
++                    // Refitted from the newest structure (the last frame's, or a kept one's).
++                    const bool refit = cur >= 0 && cur != dst && e.dyn[cur] && e.dyn_cur == cur &&
++                                       s.frame - e.dyn_frame[cur] <= 8 && e.dyn_tris == tris &&
+                                        s.frame - e.dyn_built < uint32_t(s.dyn_rebuild) &&
+-                                       e.dyn_bytes[ring] >= e.dyn_bytes[last];
+-                    builds.push_back({e.dyn[ring], desc, scratch_used, refit ? e.dyn[last] : nil});
++                                       e.dyn_bytes[dst] >= e.dyn_bytes[cur];
++                    builds.push_back({e.dyn[dst], desc, scratch_used, refit ? e.dyn[cur] : nil});
+                     scratch_used = align(scratch_used + (refit ? sz.refitScratchBufferSize
+                                                                 : sz.buildScratchBufferSize));
+                     if (refit) {
+@@ -3779,15 +3892,19 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                         ++built_count;
+                     }
+                     e.dyn_tris = tris;
+-                    e.dyn_frame[ring] = s.frame;
++                    e.dyn_frame[dst] = s.frame;
++                    e.dyn_use[dst] = s.frame;
++                    e.dyn_cur = dst;
++                    e.dyn_view_ok = f.camera_valid;
++                    std::copy(f.inv_view, f.inv_view + 12, e.dyn_inv_view);
+                     ++dynamic_count;
+                     if (d.dynamic) ++s.stat_skinned; else ++s.stat_repeated;
+-                    Inst in{e.dyn[ring], {}};
++                    Inst in{e.dyn[dst], {}};
+                     in.ps = d.ps_hash;
+                     in.key = d.key;
+                     std::copy(identity, identity + 12, in.t);
+                     set_alpha(in, e);
+-                    s.dyn_blas_now.insert((__bridge void*)e.dyn[ring]);
++                    s.dyn_blas_now.insert((__bridge void*)e.dyn[dst]);
+                     // Tests: BB_RT_SKIN_MASK / BB_RT_DYN_MASK set skinned / other dynamic instances'
+                     // ray mask (0: in no ray).
+                     if (d.dynamic && s.skin_mask >= 0) in.mask = uint32_t(s.skin_mask);
+@@ -4041,6 +4158,31 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+             [enc endEncoding];
+             s.stat_uv_gathers += gathers.size();
+         }
++        if (dyn_skip && !probe_idx.empty()) {
++            // BB_RT_DYN_NEAR / FAR: one view position per skinned draw, read Ring frames later.
++            const uint32_t n = uint32_t(probe_idx.size());
++            if (s.dyn_probe_cap[ring] < n || !s.dyn_probe_out[ring] || !s.dyn_probe_idx[ring]) {
++                const uint32_t cap = n + n / 2 + 64;
++                s.dyn_probe_out[ring] = [s.device newBufferWithLength:uint64_t(cap) * 16
++                                                              options:MTLResourceStorageModeShared];
++                s.dyn_probe_idx[ring] = [s.device newBufferWithLength:uint64_t(cap) * 4
++                                                              options:MTLResourceStorageModeShared];
++                s.dyn_probe_cap[ring] = s.dyn_probe_out[ring] && s.dyn_probe_idx[ring] ? cap : 0;
++            }
++            if (s.dyn_probe_cap[ring] >= n) {
++                std::memcpy(s.dyn_probe_idx[ring].contents, probe_idx.data(), uint64_t(n) * 4);
++                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
++                enc.label = @"bbnr rt dynamic distances";
++                [enc setComputePipelineState:s.p_dynprobe];
++                [enc setBuffer:s.view offset:0 atIndex:0];
++                [enc setBuffer:s.dyn_probe_idx[ring] offset:0 atIndex:1];
++                [enc setBuffer:s.dyn_probe_out[ring] offset:0 atIndex:2];
++                [enc setBytes:&n length:sizeof(n) atIndex:3];
++                [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++                [enc endEncoding];
++                s.dyn_probe_keys[ring] = std::move(probe_keys);
++            }
++        }
+         MTLInstanceAccelerationStructureDescriptor* tdesc =
+             [MTLInstanceAccelerationStructureDescriptor descriptor];
+         tdesc.instanceCount = insts.size();
+@@ -4774,6 +4916,13 @@ bool Encode(const Frame& f, std::string& error) {
+                         s.gpu_ms[2] / g, s.gpu_ms[3] / g);
+             const double lf = s.stat_light_frames ? double(s.stat_light_frames) : 1.0;
+             const double lg = s.gpu_light_frames ? double(s.gpu_light_frames) : 1.0;
++            if (s.dyn_near > 0.0f || s.dyn_far > 0.0f) {
++                std::printf("Ray tracing: distant animated models: %.1f a frame kept from an earlier frame "
++                            "(BB_RT_DYN_NEAR %.0f m: every 2nd frame, BB_RT_DYN_FAR %.0f m: every 4th; 0: off%s)\n",
++                            double(s.stat_dyn_reused) / n, s.dyn_near, s.dyn_far,
++                            s.p_dynprobe ? "" : "; no probe pipeline, off");
++            }
++            s.stat_dyn_reused = 0;
+             std::printf("Ray tracing: moon traced in %llu frames; alpha test: %.1f instances; surfaces "
+                         "with albedo %.1f; %.1f textures a frame, %llu surface gathers\n",
+                         (unsigned long long)s.stat_moon_frames, double(s.stat_alpha_instances) / n,
