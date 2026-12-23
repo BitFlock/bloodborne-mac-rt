@@ -27,7 +27,7 @@ were ported to Metal here.
 
 ## This fork
 
-Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` to `0017`.
+Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` to `0018`.
 `scripts/setup.sh` applies all of them.
 
 **Fixes**
@@ -45,6 +45,8 @@ Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` 
   pile, as in bloodborne-pc-path-tracing.
 - Separate brightness for lanterns and for the checkpoint lamp.
 - Distant animated models are refitted less often (about 1 ms less BLAS time).
+- The log times GI, fog, reflections and the rest separately, reports frame pacing every 300
+  frames, and writes a `slow at` line for each stretch under 20 FPS.
 
 **Settings**
 

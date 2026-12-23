@@ -1,0 +1,824 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index 09243ba..e8e118b 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -10,6 +10,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
++#include <cstdarg>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -34,6 +35,27 @@
+ 
+ namespace BbRt {
+ 
++// Every ray tracing log line is formatted first and written with one fwrite: stdout is unbuffered
++// (src/probe.c), so std::printf wrote each character on its own, and the 300-frame block took
++// up to ~1 s behind a pipe (bloodborne-pc-path-tracing's "Hitches": 995 ms -> ~1 ms).
++__attribute__((format(printf, 1, 2))) void RtLog(const char* format, ...) {
++    char stack[2048];
++    va_list args;
++    va_start(args, format);
++    const int n = std::vsnprintf(stack, sizeof(stack), format, args);
++    va_end(args);
++    if (n < 0) return;
++    if (size_t(n) < sizeof(stack)) {
++        std::fwrite(stack, 1, size_t(n), stdout);
++        return;
++    }
++    std::vector<char> heap(size_t(n) + 1);
++    va_start(args, format);
++    std::vsnprintf(heap.data(), heap.size(), format, args);
++    va_end(args);
++    std::fwrite(heap.data(), 1, size_t(n), stdout);
++}
++
+ namespace {
+ 
+ const char* const kSource = R"MSL(
+@@ -2788,8 +2810,10 @@ int EnvInt(const char* name, int fallback) {
+ // long (a water mirror's second scene pass). 8: room to spare.
+ constexpr uint32_t Ring = 8;
+ constexpr uint32_t KeepFrames = 16;     // frames a replaced GPU object outlives its last use
+-constexpr uint32_t SamplesPerFrame = 16; // counter samples: convert, BLAS, TLAS, trace, shadows, composite
+-constexpr uint32_t SampleFrames = 256;
++// Counter samples, a pair per pass: convert, BLAS, TLAS, GI (0-7), light shadows, light composite
++// (8-11), fog, post (12-15), reflections (16-17). A sample buffer holds at most 4096 samples.
++constexpr uint32_t SamplesPerFrame = 18;
++constexpr uint32_t SampleFrames = 128;
+ 
+ /// BB_RT_FLAME_FX: a flame light's brightness factor and world offset (m) this frame.
+ struct FlameFxState {
+@@ -2855,7 +2879,8 @@ int EnvInt(const char* name, int fallback) {
+     int fit_flip = -1;
+     uint64_t stat_lights = 0, stat_segments = 0, stat_rejected = 0, stat_light_draws = 0,
+              stat_light_frames = 0, stat_fit_failed = 0;
+-    double gpu_light_ms[2]{};
++    double gpu_light_ms[3]{}; ///< shadows, composite, reflections (summed over light runs)
++    uint64_t gpu_refl_runs = 0;
+     id<MTLBuffer> shadow_counts; ///< per ring slot: lit pixels, rays, blocked, ratio < 0.5, < 0.9, tile lights
+     uint64_t shadow_sum[6]{};
+     uint64_t gpu_light_frames = 0;
+@@ -3187,10 +3212,23 @@ int EnvInt(const char* name, int fallback) {
+     uint64_t stat_dyn_reused = 0;
+     uint64_t stat_frames = 0, stat_tris = 0, stat_geoms = 0, stat_skipped = 0, stat_empty = 0;
+     double stat_cpu_ms = 0;
+-    double gpu_ms[4]{};
++    double gpu_ms[6]{}; ///< convert, BLAS, TLAS, GI, fog, post (fog over gpu_fog_frames)
+     bool frame_had_lights = false;
+     std::atomic<bool> paused{false}; ///< F9: the game's own lighting
+-    uint64_t gpu_frames = 0;
++    uint64_t gpu_frames = 0, gpu_fog_frames = 0;
++    // Frame pacing, from FrameStart to FrameStart: the 300-frame lines and the slow-stretch lines.
++    // gpu_last: each pass's latest GPU time (convert, BLAS, TLAS, GI, fog, post, shadows, composite,
++    // reflections), written by the completion handlers.
++    std::chrono::steady_clock::time_point frame_clock{}, start_clock{}, slow_clock{};
++    bool frame_clock_valid = false;
++    double ft_sum = 0, ft_max = 0;
++    uint64_t ft_count = 0, ft_slow = 0, ft_very_slow = 0;
++    double ft_window[30]{};
++    uint32_t ft_window_pos = 0, ft_window_n = 0;
++    double gpu_last[9]{};
++    // Animated models' full builds by reason (see BuildScene), and those never built before.
++    uint64_t stat_dyn_full[5]{}, stat_dyn_first = 0;
++    uint32_t last_lights = 0, last_instances = 0, last_dynamic = 0, last_refitted = 0, last_built = 0;
+ };
+ 
+ State& St() {
+@@ -3238,12 +3276,12 @@ static void Bury(State& s, id object) {
+     NSError* error = nil;
+     id<MTLFunction> fn = [lib newFunctionWithName:name];
+     if (!fn) {
+-        std::printf("Ray tracing: kernel %s missing\n", name.UTF8String);
++        RtLog("Ray tracing: kernel %s missing\n", name.UTF8String);
+         return nil;
+     }
+     id<MTLComputePipelineState> p = [lib.device newComputePipelineStateWithFunction:fn error:&error];
+     if (!p) {
+-        std::printf("Ray tracing: pipeline %s: %s\n", name.UTF8String,
++        RtLog("Ray tracing: pipeline %s: %s\n", name.UTF8String,
+                     error ? error.localizedDescription.UTF8String : "unknown");
+     }
+     return p;
+@@ -3285,7 +3323,7 @@ bool Ready(void* device_handle) {
+     @autoreleasepool {
+         s.device = (__bridge id<MTLDevice>)device_handle;
+         if (!s.device || !s.device.supportsRaytracing) {
+-            std::printf("Ray tracing: off (this Metal device has no ray tracing)\n");
++            RtLog("Ray tracing: off (this Metal device has no ray tracing)\n");
+             return false;
+         }
+         NSError* error = nil;
+@@ -3294,7 +3332,7 @@ bool Ready(void* device_handle) {
+         options.mathMode = MTLMathModeSafe;
+         id<MTLLibrary> lib = [s.device newLibraryWithSource:@(kSource) options:options error:&error];
+         if (!lib) {
+-            std::printf("Ray tracing: off (kernels did not compile: %s)\n",
++            RtLog("Ray tracing: off (kernels did not compile: %s)\n",
+                         error ? error.localizedDescription.UTF8String : "unknown");
+             return false;
+         }
+@@ -3332,7 +3370,7 @@ bool Ready(void* device_handle) {
+             !s.p_shadow || !s.p_sdebug || !s.p_ldebug || !s.p_skymean || !s.p_uvgather || !s.p_reflect ||
+             !s.p_storescene || !s.p_fogshafts || !s.p_fogapply || !s.p_lummeter || !s.p_dnprep || !s.f_lcomp_vs ||
+             !s.f_lcomp_fs) {
+-            std::printf("Ray tracing: off (a pipeline failed)\n");
++            RtLog("Ray tracing: off (a pipeline failed)\n");
+             return false;
+         }
+         // BB_RT_LOOK (1): the motivated-light look (bloodborne-pc-path-tracing's): the flat ambient
+@@ -3364,7 +3402,7 @@ bool Ready(void* device_handle) {
+         s.refresh_frames = std::max(1, EnvInt("BB_RT_REFRESH", 120));
+         s.refresh_tris = std::max(0, EnvInt("BB_RT_REFRESH_TRIS", 150000));
+         s.evict_frames = std::max(Ring + 2, uint32_t(EnvInt("BB_RT_EVICT", 300)));
+-        std::printf("Ray tracing: %u frames in flight per ring slot, replaced GPU objects kept %u frames\n", Ring, KeepFrames);
++        RtLog("Ray tracing: %u frames in flight per ring slot, replaced GPU objects kept %u frames\n", Ring, KeepFrames);
+         // The game draws only what is in view: a pillar behind the camera casts no shadow, and the
+         // shadows on the floor change as the camera turns. Static entries drawn in BB_RT_KEEP_USES
+         // frames stay in the scene for BB_RT_KEEP frames out of view (world-anchored; a moving prop
+@@ -3453,17 +3491,17 @@ bool Ready(void* device_handle) {
+         s.fx_lamp_rmax = std::clamp(EnvFloat("BB_RT_LAMP_RMAX", 6.0f), 0.0f, 100.0f);
+         s.fx_fire_lift = std::clamp(EnvFloat("BB_RT_FIRE_LIFT", 0.5f), 0.0f, 3.0f);
+         s.fx_fire_rmin = std::clamp(EnvFloat("BB_RT_FIRE_LIFT_RMIN", 10.0f), 0.0f, 100.0f);
+-        std::printf("Ray tracing: flames %s (BB_RT_FLAME_FX): flicker x%.2f (steady ones %.2f), sway %.3f m "
++        RtLog("Ray tracing: flames %s (BB_RT_FLAME_FX): flicker x%.2f (steady ones %.2f), sway %.3f m "
+                     "(fixed %.3f m), big fires x%.2f, fire pits lifted %.2f m\n",
+                     s.flame_fx ? "as bloodborne-pc-path-tracing" : "as the game", s.fx_flicker, s.fx_steady,
+                     s.fx_sway, s.fx_fixed_sway, s.fx_big_gain, s.fx_fire_lift);
+         if (s.checkpoint_gain > 1.0f)
+-            std::printf("Ray tracing: checkpoint lamps %.2fx brighter, real sources (BB_RT_CHECKPOINT_GAIN)\n",
++            RtLog("Ray tracing: checkpoint lamps %.2fx brighter, real sources (BB_RT_CHECKPOINT_GAIN)\n",
+                         s.checkpoint_gain);
+         if (s.lantern_gain != 1.0f)
+-            std::printf("Ray tracing: checkpoint and wall lanterns %.2fx brighter again (BB_RT_LANTERN_GAIN)\n",
++            RtLog("Ray tracing: checkpoint and wall lanterns %.2fx brighter again (BB_RT_LANTERN_GAIN)\n",
+                         s.lantern_gain);
+-        std::printf("Ray tracing: lamps raised to a colour sum of %.2f (BB_RT_FILL_LAMP_MIN; 0: off; as "
++        RtLog("Ray tracing: lamps raised to a colour sum of %.2f (BB_RT_FILL_LAMP_MIN; 0: off; as "
+                     "bloodborne-pc-path-tracing's LampFloor)\n",
+                     s.lantern_min);
+         s.player_light = std::clamp(EnvFloat("BB_RT_PLAYER_LIGHT", 0.15f), 0.0f, 1.0f);
+@@ -3538,7 +3576,7 @@ bool Ready(void* device_handle) {
+         s.flame_dim_fill = EnvInt("BB_RT_FLAME_DIM_FILL", 0);
+         s.local_gain = std::max(0.0f, EnvFloat("BB_RT_LOCAL_GAIN", 1.0f));
+         s.fog_veil = std::clamp(EnvFloat("BB_RT_FOG_VEIL", 1.0f), 0.0f, 2.0f);
+-        std::printf("Ray tracing: direct lighting %s (source %.2f R, core %.2f, reach %.1f R, gain %.2f, specular %.2f, wrap %.2f, size %.3f R)\n",
++        RtLog("Ray tracing: direct lighting %s (source %.2f R, core %.2f, reach %.1f R, gain %.2f, specular %.2f, wrap %.2f, size %.3f R)\n",
+                     s.direct ? "ours" : "the game's", s.dl_src, s.dl_core, s.dl_range, s.dl_gain, s.dl_spec,
+                     s.dl_wrap, s.dl_size);
+         if (const char* pp = std::getenv("BB_RT_PROBE_PX"); pp && std::sscanf(pp, "%d,%d", &s.probe_x, &s.probe_y) != 2) {
+@@ -3563,7 +3601,7 @@ bool Ready(void* device_handle) {
+         s.shadow_bias = EnvFloat("BB_RT_SHADOW_BIAS", 0.03f);
+         s.light_clear = EnvFloat("BB_RT_LIGHT_CLEAR", 0.5f);
+         s.shadow_strength = std::clamp(EnvFloat("BB_RT_SHADOW_STRENGTH", 1.0f), 0.0f, 1.0f);
+-        std::printf("Ray tracing: on (Metal, %s): debug view %d, GI %s (strength %.2f, %d spp, "
++        RtLog("Ray tracing: on (Metal, %s): debug view %d, GI %s (strength %.2f, %d spp, "
+                     "history %.0f, sky %.2f), light shadows %s (%d rays, 1/%d resolution, bias %.3f, "
+                     "clear %.2f, strength %.2f), moon %s, ambient %.2f (reflections %.2f), GPU timing "
+                     "%s, y %s\n",
+@@ -3606,7 +3644,7 @@ static void ApplyShotSettings(State& s, int index) {
+         }
+         all = all.substr(semi + 1);
+     }
+-    std::printf("Ray tracing: settings for capture %d: %s\n", index + 1, group.c_str());
++    RtLog("Ray tracing: settings for capture %d: %s\n", index + 1, group.c_str());
+     size_t at = 0;
+     while (at < group.size()) {
+         size_t comma = group.find(',', at);
+@@ -3677,13 +3715,48 @@ static void ApplyShotSettings(State& s, int index) {
+         else if (k == "FOG") s.fog_shafts = int(v);
+         else if (k == "GI") s.gi_on = int(v);
+         else if (k == "REFLECT") s.reflections = int(v);
+-        else std::printf("Ray tracing: unknown shot setting %s\n", k.c_str());
++        else RtLog("Ray tracing: unknown shot setting %s\n", k.c_str());
+     }
+ }
+ 
+ void FrameStart() {
+     State& s = St();
+     std::scoped_lock lock{s.mutex};
++    {
++        // Frame pacing: the time since the last frame's start, into the 300-frame line; a
++        // slow stretch (30 frames averaging over 50 ms) gets a line of its own, at most every 3 s,
++        // with the last frame's scene and each pass's GPU time.
++        const auto now = std::chrono::steady_clock::now();
++        if (!s.frame_clock_valid) {
++            s.start_clock = s.slow_clock = now;
++        } else if (!s.paused.load(std::memory_order_relaxed)) {
++            const double ms = std::chrono::duration<double, std::milli>(now - s.frame_clock).count();
++            s.ft_sum += ms;
++            s.ft_max = std::max(s.ft_max, ms);
++            ++s.ft_count;
++            if (ms > 50.0) ++s.ft_slow;
++            if (ms > 100.0) ++s.ft_very_slow;
++            s.ft_window[s.ft_window_pos] = ms;
++            s.ft_window_pos = (s.ft_window_pos + 1) % 30;
++            s.ft_window_n = std::min(s.ft_window_n + 1, 30u);
++            double sum = 0;
++            for (uint32_t i = 0; i < s.ft_window_n; ++i) sum += s.ft_window[i];
++            const double mean = sum / double(s.ft_window_n);
++            if (s.ft_window_n == 30 && mean > 50.0 &&
++                std::chrono::duration<double>(now - s.slow_clock).count() > 3.0) {
++                s.slow_clock = now;
++                const double* g = s.gpu_last;
++                RtLog("Ray tracing: slow at %.0f s: 30 frames at %.1f ms (%.0f FPS); last frame %u lights, "
++                            "%u instances, %u dynamic (%u refitted), %u built; GPU ms convert %.2f, BLAS %.2f, "
++                            "TLAS %.2f, shadows %.2f, composite %.2f, reflections %.2f, GI %.2f, fog %.2f, post %.2f\n",
++                            std::chrono::duration<double>(now - s.start_clock).count(), mean, 1000.0 / mean,
++                            s.dbg_light_count, s.last_instances, s.last_dynamic, s.last_refitted, s.last_built,
++                            g[0], g[1], g[2], g[6], g[7], g[8], g[3], g[4], g[5]);
++            }
++        }
++        s.frame_clock = now;
++        s.frame_clock_valid = true;
++    }
+     if (s.ok && !s.shots_started) {
+         s.shots_started = true;
+         ApplyShotSettings(s, 0);
+@@ -3728,6 +3801,7 @@ void SetAlbedo(void* texture, bool logical_srgb) {
+ bool BuildScene(State& s, const Frame& f, std::string& error) {
+     {
+         const auto cpu_start = std::chrono::steady_clock::now();
++        const uint64_t refits_before = s.stat_refitted;
+         id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)f.command_buffer;
+         id<MTLBuffer> positions = (__bridge id<MTLBuffer>)f.positions;
+         if (!cmd || !positions) {
+@@ -4027,6 +4101,15 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                     if (refit) {
+                         ++s.stat_refitted;
+                     } else {
++                        // Why a full build: no structure to refit from, another triangle count,
++                        // the last one too old, the periodic rebuild, or the slot (same or smaller).
++                        const int why = cur < 0 || !e.dyn[cur] || e.dyn_cur != cur ? 0
++                                        : e.dyn_tris != tris                          ? 1
++                                        : s.frame - e.dyn_frame[cur] > 8              ? 2
++                                        : s.frame - e.dyn_built >= uint32_t(s.dyn_rebuild) ? 3
++                                                                                      : 4;
++                        ++s.stat_dyn_full[why];
++                        if (why == 0 && e.dyn_built == 0) ++s.stat_dyn_first;
+                         e.dyn_built = s.frame;
+                         built_tris += tris;
+                         ++built_count;
+@@ -4405,6 +4488,10 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         s.stat_dynamic += dynamic_count;
+         s.stat_refreshed += refreshed;
+         s.stat_misses += misses;
++        s.last_instances = uint32_t(insts.size());
++        s.last_dynamic = uint32_t(dynamic_count);
++        s.last_built = uint32_t(built_count);
++        s.last_refitted = uint32_t(s.stat_refitted - refits_before);
+         s.stat_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                                      cpu_start).count();
+         if (timing) {
+@@ -4419,7 +4506,9 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                 for (int i = 0; i < 3; ++i) {
+                     const uint64_t a = t[i * 2].timestamp, b = t[i * 2 + 1].timestamp;
+                     if (a != MTLCounterErrorValue && b != MTLCounterErrorValue && b >= a) {
+-                        st.gpu_ms[i] += double(b - a) * tick / 1.0e6;
++                        const double ms = double(b - a) * tick / 1.0e6;
++                        st.gpu_ms[i] += ms;
++                        st.gpu_last[i] = ms;
+                     }
+                 }
+             }];
+@@ -4489,6 +4578,7 @@ bool Encode(const Frame& f, std::string& error) {
+         const uint32_t slot = s.frame % SampleFrames;
+         const uint32_t base = slot * SamplesPerFrame;
+         const bool timing = s.timing;
++        const uint64_t fog_frames_before = s.stat_fog_frames;
+         const auto compute = [&](uint32_t pass) -> id<MTLComputeCommandEncoder> {
+             if (!timing) return [cmd computeCommandEncoder];
+             MTLComputePassDescriptor* pd = [MTLComputePassDescriptor computePassDescriptor];
+@@ -4788,6 +4878,14 @@ bool Encode(const Frame& f, std::string& error) {
+             const bool fog_now = s.fog_shafts && (s.debug_mode == 0 || s.debug_mode == 10 || s.debug_mode == 11) && s.fog_buf && s.fog_bytes >= 96 &&
+                                  s.sets_buf && s.sets_bytes >= 288 && s.set_ids &&
+                                  s.set_ids.width == f.width && s.set_ids.height == f.height;
++            if (fog_now) {
++                // Its own encoder, for its own GPU time (pass 6).
++                [enc endEncoding];
++                enc = compute(6);
++                enc.label = @"bbnr rt fog";
++                [enc setAccelerationStructure:s.tlas[ring] atBufferIndex:0];
++                for (id<MTLAccelerationStructure> blas in unique) [enc useResource:blas usage:MTLResourceUsageRead];
++            }
+             if (fog_now) {
+                 const uint32_t fs = 4;
+                 const uint32_t fw = (f.width + fs - 1) / fs, fh = (f.height + fs - 1) / fs;
+@@ -4827,7 +4925,7 @@ bool Encode(const Frame& f, std::string& error) {
+                     static const bool fog_log = std::getenv("BB_RT_FOG_LOG") != nullptr;
+                     if (fog_log && s.frame % 60 == 0) {
+                         const uint32_t samples = ((fw + 15) / 16) * ((fh + 15) / 16);
+-                        std::printf("Ray tracing: fog log frame %u: game fog amount %.4f falloff %.4f (screen means)\n", s.frame,
++                        RtLog("Ray tracing: fog log frame %u: game fog amount %.4f falloff %.4f (screen means)\n", s.frame,
+                                     double(st[2]) / 1000.0 / std::max(1u, samples), double(st[3]) / 1000.0 / std::max(1u, samples));
+                     }
+                     st[0] = st[1] = st[2] = st[3] = 0;
+@@ -4903,6 +5001,10 @@ bool Encode(const Frame& f, std::string& error) {
+                 s.fog_history = true;
+                 ++s.stat_fog_frames;
+             }
++            // Exposure, grade, denoiser inputs and the stored image: pass 7.
++            [enc endEncoding];
++            enc = compute(7);
++            enc.label = @"bbnr rt post";
+             // Auto exposure: read this ring slot's last measurement (that frame is done), adapt,
+             // measure this frame.
+             if (s.auto_exposure && s.debug_mode == 0) {
+@@ -4937,7 +5039,7 @@ bool Encode(const Frame& f, std::string& error) {
+                     s.ae_now.store(s.ae_factor, std::memory_order_relaxed);
+                     static const bool ae_log = std::getenv("BB_RT_AE_LOG") != nullptr;
+                     if (ae_log && s.frame % 15 == 0) {
+-                        std::printf("Ray tracing: AE frame %u log2 avg %.2f target %.3f factor %.3f\n", s.frame,
++                        RtLog("Ray tracing: AE frame %u log2 avg %.2f target %.3f factor %.3f\n", s.frame,
+                                     s.ae_log_avg, target, s.ae_factor);
+                     }
+                     s.stat_ae_log += s.ae_log_avg;
+@@ -5039,28 +5141,41 @@ bool Encode(const Frame& f, std::string& error) {
+         if (timing) {
+             id<MTLCounterSampleBuffer> samples = s.samples;
+             const double tick = s.tick_ns;
++            const bool fog_timed = s.stat_fog_frames != fog_frames_before;
+             [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+-                NSData* data = [samples resolveCounterRange:NSMakeRange(base + 6, 2)];
+-                if (!data || data.length < 2 * sizeof(MTLCounterResultTimestamp)) return;
++                // Samples 6-7 (GI), 12-13 (fog, if it ran), 14-15 (post).
++                NSData* data = [samples resolveCounterRange:NSMakeRange(base + 6, 10)];
++                if (!data || data.length < 10 * sizeof(MTLCounterResultTimestamp)) return;
+                 const auto* t = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+                 State& st = St();
+                 std::scoped_lock l{st.mutex};
+-                const uint64_t a = t[0].timestamp, b = t[1].timestamp;
+-                if (a != MTLCounterErrorValue && b != MTLCounterErrorValue && b >= a) {
+-                    st.gpu_ms[3] += double(b - a) * tick / 1.0e6;
++                const auto pass = [&](int at, int slot) {
++                    const uint64_t a = t[at].timestamp, b = t[at + 1].timestamp;
++                    if (a == MTLCounterErrorValue || b == MTLCounterErrorValue || b < a) return;
++                    const double ms = double(b - a) * tick / 1.0e6;
++                    st.gpu_ms[slot] += ms;
++                    st.gpu_last[slot] = ms;
++                };
++                pass(0, 3);
++                if (fog_timed) {
++                    pass(6, 4);
++                    ++st.gpu_fog_frames;
++                } else {
++                    st.gpu_last[4] = 0;
+                 }
++                pass(8, 5);
+                 ++st.gpu_frames;
+             }];
+         }
+         if (s.stat_frames % 300 == 0) {
+             const double n = double(s.stat_frames);
+             const double g = s.gpu_frames ? double(s.gpu_frames) : 1.0;
+-            std::printf("Ray tracing: %llu frames (%llu without draws); per frame %.0f triangles in "
++            RtLog("Ray tracing: %llu frames (%llu without draws); per frame %.0f triangles in "
+                         "%.0f instances (%.0f kept out of view), %.1f skipped; BLAS built %.1f (%.0f triangles), dynamic %.1f (%.1f "
+                         "skinned, %.1f repeated, %.1f refitted), %.1f new, %.1f refreshed; cache %zu "
+                         "entries, %.0f MiB; draws %.1f new, "
+-                        "%.1f gone; CPU %.2f ms; GPU convert %.2f ms, BLAS %.2f ms, TLAS %.2f ms, trace "
+-                        "%.2f ms\n",
++                        "%.1f gone; CPU %.2f ms; GPU convert %.2f ms, BLAS %.2f ms, TLAS %.2f ms, GI "
++                        "%.2f ms, fog %.2f ms, post %.2f ms\n",
+                         (unsigned long long)s.stat_frames, (unsigned long long)s.stat_empty,
+                         double(s.stat_tris) / n, double(s.stat_geoms) / n, double(s.stat_kept) / n,
+                         double(s.stat_skipped) / n,
+@@ -5071,37 +5186,56 @@ bool Encode(const Frame& f, std::string& error) {
+                         double(s.stat_refreshed) / n, s.cache.size(),
+                         double(s.cache_bytes) / 1048576.0, double(s.stat_new) / n,
+                         double(s.stat_gone) / n, s.stat_cpu_ms / n, s.gpu_ms[0] / g, s.gpu_ms[1] / g,
+-                        s.gpu_ms[2] / g, s.gpu_ms[3] / g);
++                        s.gpu_ms[2] / g, s.gpu_ms[3] / g,
++                        s.gpu_ms[4] / (s.gpu_fog_frames ? double(s.gpu_fog_frames) : 1.0), s.gpu_ms[5] / g);
++            if (s.ft_count) {
++                const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - s.start_clock).count();
++                RtLog("Ray tracing: frame pacing at %.0f s: %llu frames, mean %.1f ms (%.0f FPS), worst %.1f ms, "
++                            "%llu over 50 ms, %llu over 100 ms\n",
++                            t, (unsigned long long)s.ft_count, s.ft_sum / double(s.ft_count),
++                            1000.0 * double(s.ft_count) / std::max(s.ft_sum, 1.0), s.ft_max,
++                            (unsigned long long)s.ft_slow, (unsigned long long)s.ft_very_slow);
++            }
++            s.ft_sum = s.ft_max = 0;
++            s.ft_count = s.ft_slow = s.ft_very_slow = 0;
+             const double lf = s.stat_light_frames ? double(s.stat_light_frames) : 1.0;
+             const double lg = s.gpu_light_frames ? double(s.gpu_light_frames) : 1.0;
+             if (s.dyn_near > 0.0f || s.dyn_far > 0.0f) {
+-                std::printf("Ray tracing: distant animated models: %.1f a frame kept from an earlier frame "
++                RtLog("Ray tracing: distant animated models: %.1f a frame kept from an earlier frame "
+                             "(BB_RT_DYN_NEAR %.0f m: every 2nd frame, BB_RT_DYN_FAR %.0f m: every 4th; 0: off%s)\n",
+                             double(s.stat_dyn_reused) / n, s.dyn_near, s.dyn_far,
+                             s.p_dynprobe ? "" : "; no probe pipeline, off");
+             }
+             s.stat_dyn_reused = 0;
+-            std::printf("Ray tracing: moon traced in %llu frames; alpha test: %.1f instances; surfaces "
++            RtLog("Ray tracing: animated models fully built a frame: %.1f without a structure to refit "
++                        "(%.1f never built before), %.1f with another triangle count, %.1f after more than 8 "
++                        "frames, %.1f periodic (BB_RT_DYN_REBUILD %d), %.1f for the slot\n",
++                        double(s.stat_dyn_full[0]) / n, double(s.stat_dyn_first) / n, double(s.stat_dyn_full[1]) / n,
++                        double(s.stat_dyn_full[2]) / n, double(s.stat_dyn_full[3]) / n, s.dyn_rebuild,
++                        double(s.stat_dyn_full[4]) / n);
++            for (auto& v : s.stat_dyn_full) v = 0;
++            s.stat_dyn_first = 0;
++            RtLog("Ray tracing: moon traced in %llu frames; alpha test: %.1f instances; surfaces "
+                         "with albedo %.1f; %.1f textures a frame, %llu surface gathers\n",
+                         (unsigned long long)s.stat_moon_frames, double(s.stat_alpha_instances) / n,
+                         double(s.stat_surfaces) / n, double(s.stat_alpha_textures) / n,
+                         (unsigned long long)s.stat_uv_gathers);
+-            std::printf("Ray tracing: reflections in %llu frames, fog shafts in %llu\n",
++            RtLog("Ray tracing: reflections in %llu frames, fog shafts in %llu\n",
+                         (unsigned long long)s.stat_refl_frames, (unsigned long long)s.stat_fog_frames);
+             s.stat_refl_frames = s.stat_fog_frames = 0;
+             if (s.motivated) {
+                 if (s.moon_own) {
+                 const double pf = s.stat_portal_frames ? double(s.stat_portal_frames) : 1.0;
+-                std::printf("Ray tracing: windows: %zu known (%llu new); %.1f window instances a frame; largest target-4 "
++                RtLog("Ray tracing: windows: %zu known (%llu new); %.1f window instances a frame; largest target-4 "
+                             "luminance %.4f, %.1f pixels over %.3f a frame\n",
+                             s.portals.size(), (unsigned long long)s.stat_portal_new, double(s.stat_portal_insts) / pf,
+                             s.stat_portal_max, double(s.stat_portal_pixels) / pf, s.portal_lum);
+                 s.stat_portal_new = s.stat_portal_pixels = s.stat_portal_insts = s.stat_portal_frames = 0;
+                 s.stat_portal_max = 0.0f;
+             }
+-            if (s.window_light) std::printf("Ray tracing: window projectors: %u lit (of %zu windows seen)\n", s.stat_window_lights, s.windows.size());
++            if (s.window_light) RtLog("Ray tracing: window projectors: %u lit (of %zu windows seen)\n", s.stat_window_lights, s.windows.size());
+             if (s.window_log) {
+-                std::printf("Ray tracing: window finder: %llu glass instances flagged, %llu window pixels (since the last line); %zu windows\n",
++                RtLog("Ray tracing: window finder: %llu glass instances flagged, %llu window pixels (since the last line); %zu windows\n",
+                             (unsigned long long)s.stat_window_flagged, (unsigned long long)s.stat_window_pixels, s.windows.size());
+                 s.stat_window_flagged = s.stat_window_pixels = 0;
+             }
+@@ -5150,33 +5284,33 @@ bool Encode(const Frame& f, std::string& error) {
+                             near = &sp;
+                         }
+                     }
+-                    std::printf("Ray tracing: window %u ps %016llx at %.2f %.2f %.2f, out %+.2f %+.2f %+.2f, glow %.3f, %.0f samples; "
++                    RtLog("Ray tracing: window %u ps %016llx at %.2f %.2f %.2f, out %+.2f %+.2f %+.2f, glow %.3f, %.0f samples; "
+                                 "moon %+.2f %+.2f %+.2f (facing %+.2f)",
+                                 id, (unsigned long long)w->ps, pos[0], pos[1], pos[2], out[0], out[1], out[2], w->glow, w->samples,
+                                 moon[0], moon[1], moon[2], facing);
+                     if (near) {
+                         const double in = -(near->axis[0] * out[0] + near->axis[1] * out[1] + near->axis[2] * out[2]);
+-                        std::printf("; spot %.1f m off (R %.0f, axis %+.2f %+.2f %+.2f, into the room %+.2f)", std::sqrt(best),
++                        RtLog("; spot %.1f m off (R %.0f, axis %+.2f %+.2f %+.2f, into the room %+.2f)", std::sqrt(best),
+                                     near->R, near->axis[0], near->axis[1], near->axis[2], in);
+                     } else {
+-                        std::printf("; no spot within 5 m");
++                        RtLog("; no spot within 5 m");
+                     }
+-                    std::printf("\n");
++                    RtLog("\n");
+                     for (size_t k = 0; k < w->panes.size(); ++k) {
+                         const WindowLightHost& o = w->panes[k];
+-                        std::printf("Ray tracing:   pane %zu at %.2f %.2f %.2f, %.2f x %.2f m, out %+.2f %+.2f %+.2f, beam %+.2f %+.2f %+.2f\n",
++                        RtLog("Ray tracing:   pane %zu at %.2f %.2f %.2f, %.2f x %.2f m, out %+.2f %+.2f %+.2f, beam %+.2f %+.2f %+.2f\n",
+                                     k + 1, o.c[0], o.c[1], o.c[2], 2.0f * o.c[3], 2.0f * o.u[3], o.n[0], o.n[1], o.n[2],
+                                     o.d[0], o.d[1], o.d[2]);
+                     }
+                 }
+             }
+-            std::printf("Ray tracing: motivated lights: %llu real, %llu fills dropped, %llu the hunter's (x%.2f); ours in %llu frames\n",
++            RtLog("Ray tracing: motivated lights: %llu real, %llu fills dropped, %llu the hunter's (x%.2f); ours in %llu frames\n",
+                             (unsigned long long)s.stat_kind[0], (unsigned long long)s.stat_kind[1],
+                             (unsigned long long)s.stat_kind[2], s.player_light,
+                             (unsigned long long)s.stat_direct_frames);
+                 s.stat_kind[0] = s.stat_kind[1] = s.stat_kind[2] = 0;
+                 s.stat_direct_frames = 0;
+-                std::printf("Ray tracing: light normals captured in %llu frames, %zu textures\n",
++                RtLog("Ray tracing: light normals captured in %llu frames, %zu textures\n",
+                             (unsigned long long)s.stat_normal_frames, s.normal_ptrs.size());
+                 s.stat_normal_frames = 0;
+                 s.normal_ptrs.clear();
+@@ -5184,46 +5318,46 @@ bool Encode(const Frame& f, std::string& error) {
+ 
+             if (s.ncount && static_cast<const uint32_t*>(s.ncount.contents)[16] > 0) {
+                 uint32_t* c = static_cast<uint32_t*>(s.ncount.contents);
+-                std::printf("Ray tracing: normal frames agreeing with the depth (of %u):", c[16]);
+-                for (int k = 0; k < 16; ++k) std::printf(" %d:%.3f", k, double(c[k]) / c[16]);
+-                std::printf("\n");
++                RtLog("Ray tracing: normal frames agreeing with the depth (of %u):", c[16]);
++                for (int k = 0; k < 16; ++k) RtLog(" %d:%.3f", k, double(c[k]) / c[16]);
++                RtLog("\n");
+                 std::memset(c, 0, 17 * 4);
+             }
+             if (s.ncount && static_cast<const uint32_t*>(s.ncount.contents)[32 + 3] > 0) {
+                 uint32_t* g = static_cast<uint32_t*>(s.ncount.contents) + 32;
+-                std::printf("Ray tracing: local light per cell (8x6), game / ours / moon, mean luma:");
++                RtLog("Ray tracing: local light per cell (8x6), game / ours / moon, mean luma:");
+                 for (int i = 0; i < 48; ++i) {
+                     const double n = std::max(1u, g[i * 4 + 3]);
+-                    std::printf("%s %.3f/%.3f/%.3f", i % 8 == 0 ? "\n " : " |", g[i * 4] / 1000.0 / n,
++                    RtLog("%s %.3f/%.3f/%.3f", i % 8 == 0 ? "\n " : " |", g[i * 4] / 1000.0 / n,
+                                 g[i * 4 + 1] / 1000.0 / n, g[i * 4 + 2] / 1000.0 / n);
+                 }
+-                std::printf("\n");
++                RtLog("\n");
+                 std::memset(g, 0, 48 * 4 * 4);
+             }
+             if (s.texshow_frames && s.probe_buf) {
+                 const float* v = static_cast<const float*>(s.probe_buf.contents) + 1024;
+-                std::printf("Ray tracing: debug %d texture samples (8x6 grid, rgba):", s.debug_mode);
++                RtLog("Ray tracing: debug %d texture samples (8x6 grid, rgba):", s.debug_mode);
+                 for (int i = 0; i < 48; ++i) {
+-                    std::printf("%s %.3f %.3f %.3f %.3f", i % 8 == 0 ? "\n " : " |", v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]);
++                    RtLog("%s %.3f %.3f %.3f %.3f", i % 8 == 0 ? "\n " : " |", v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]);
+                 }
+-                std::printf("\n");
++                RtLog("\n");
+                 s.texshow_frames = 0;
+             }
+             if (s.probe_x >= 0 && s.probe_buf) {
+                 const float* pr = static_cast<const float*>(s.probe_buf.contents);
+                 const int m = int(pr[0]);
+-                std::printf("Ray tracing: probe pixel %d,%d at view %.2f %.2f %.2f: %d tile lights; visible %.3f of %.4f (%.4f lit, %.0f traced)\n", s.probe_x,
++                RtLog("Ray tracing: probe pixel %d,%d at view %.2f %.2f %.2f: %d tile lights; visible %.3f of %.4f (%.4f lit, %.0f traced)\n", s.probe_x,
+                             s.probe_y, pr[1], pr[2], pr[3], m, pr[4], pr[5], pr[6], pr[7]);
+                 for (int j = 0; j < m && j < 120; ++j) {
+                     const float* o = pr + 8 + j * 8;
+                     if (!(o[1] < 1.0f)) continue; // out of range
+-                    std::printf("  light %4.0f  R %6.2f  d/R %.2f  N.L %+.2f  weight %.4f  colour %.3f %.3f %.3f\n",
++                    RtLog("  light %4.0f  R %6.2f  d/R %.2f  N.L %+.2f  weight %.4f  colour %.3f %.3f %.3f\n",
+                                 o[0], o[7], std::sqrt(std::max(o[1], 0.0f)), o[2], o[3], o[4], o[5], o[6]);
+                 }
+             }
+             if (s.stat_ae_frames) {
+                 const double af = double(s.stat_ae_frames);
+-                std::printf("Ray tracing: auto exposure: scene log2 average %.2f (%.4f), factor %.2f "
++                RtLog("Ray tracing: auto exposure: scene log2 average %.2f (%.4f), factor %.2f "
+                             "(reference %.3f, power %.2f, %.2f..%.2f)\n",
+                             s.stat_ae_log / af, std::exp2(s.stat_ae_log / af), s.stat_ae_factor / af,
+                             s.ae_ref, s.ae_power, s.ae_min, s.ae_max);
+@@ -5232,20 +5366,23 @@ bool Encode(const Frame& f, std::string& error) {
+             }
+             s.stat_moon_frames = s.stat_alpha_instances = s.stat_alpha_textures = s.stat_uv_gathers = 0;
+             s.stat_surfaces = 0;
+-            std::printf("Ray tracing: light shadows in %llu of %llu frames: per such frame %.0f lights "
++            RtLog("Ray tracing: light shadows in %llu of %llu frames: per such frame %.0f lights "
+                         "from %.0f draws in %.1f runs, %.1f rejected, %.1f repeats dropped, %llu fits "
+                         "failed (last: residual "
+-                        "%.2g, scale %.4f, y %s); GPU shadows %.2f ms, composite %.2f ms\n",
++                        "%.2g, scale %.4f, y %s); GPU shadows %.2f ms, composite %.2f ms, reflections %.2f ms "
++                        "(per run, in %llu runs)\n",
+                         (unsigned long long)s.stat_light_frames, (unsigned long long)s.stat_frames,
+                         double(s.stat_lights) / lf, double(s.stat_light_draws) / lf,
+                         double(s.stat_segments) / lf, double(s.stat_rejected) / lf,
+                         double(s.stat_dupes) / lf,
+                         (unsigned long long)s.stat_fit_failed, s.fit_residual, s.fit_scale,
+                         s.fit_flip == 1 ? "up" : s.fit_flip == 0 ? "down" : "-",
+-                        s.gpu_light_ms[0] / lg, s.gpu_light_ms[1] / lg);
++                        s.gpu_light_ms[0] / lg, s.gpu_light_ms[1] / lg,
++                        s.gpu_light_ms[2] / (s.gpu_refl_runs ? double(s.gpu_refl_runs) : 1.0),
++                        (unsigned long long)s.gpu_refl_runs);
+             {
+                 const double px = s.shadow_sum[0] ? double(s.shadow_sum[0]) : 1.0;
+-                std::printf("Ray tracing: light shadow pixels %.0f a frame: %.1f tile lights, %.2f rays "
++                RtLog("Ray tracing: light shadow pixels %.0f a frame: %.1f tile lights, %.2f rays "
+                             "each, %.1f %% of rays blocked, %.2f %% of pixels below 0.9 lit, %.2f %% "
+                             "below 0.5\n",
+                             double(s.shadow_sum[0]) / lf, double(s.shadow_sum[5]) / px,
+@@ -5256,14 +5393,14 @@ bool Encode(const Frame& f, std::string& error) {
+             }
+             s.stat_lights = s.stat_segments = s.stat_rejected = s.stat_light_draws = s.stat_dupes = 0;
+             s.stat_light_frames = s.stat_fit_failed = 0;
+-            s.gpu_light_ms[0] = s.gpu_light_ms[1] = 0;
+-            s.gpu_light_frames = 0;
++            for (auto& v : s.gpu_light_ms) v = 0;
++            s.gpu_light_frames = s.gpu_refl_runs = 0;
+             s.stat_new = s.stat_gone = s.stat_moved = 0;
+             s.stat_built = s.stat_built_tris = s.stat_dynamic = s.stat_refreshed = s.stat_misses = 0;
+             s.stat_skinned = s.stat_repeated = s.stat_refitted = s.stat_kept = 0;
+             if (s.debug_mode == 5) {
+                 const double all = double(s.check_sum[0] + s.check_sum[1] + s.check_sum[2]);
+-                std::printf("Ray tracing: alignment check: %.2f %% of raster geometry pixels agree "
++                RtLog("Ray tracing: alignment check: %.2f %% of raster geometry pixels agree "
+                             "with the traced depth, %.2f %% hit elsewhere, %.2f %% missed; %llu sky "
+                             "pixels hit\n",
+                             all ? 100.0 * s.check_sum[0] / all : 0.0,
+@@ -5274,8 +5411,8 @@ bool Encode(const Frame& f, std::string& error) {
+             }
+             s.stat_frames = s.stat_tris = s.stat_geoms = s.stat_skipped = s.stat_empty = 0;
+             s.stat_cpu_ms = 0;
+-            s.gpu_ms[0] = s.gpu_ms[1] = s.gpu_ms[2] = s.gpu_ms[3] = 0;
+-            s.gpu_frames = 0;
++            for (auto& v : s.gpu_ms) v = 0;
++            s.gpu_frames = s.gpu_fog_frames = 0;
+         }
+         NextFrame(s);
+         return true;
+@@ -5420,7 +5557,7 @@ bool InverseAffine(const Affine& t, double inv[4][4]) {
+     NSError* error = nil;
+     id<MTLRenderPipelineState> p = [s.device newRenderPipelineStateWithDescriptor:d error:&error];
+     if (!p) {
+-        std::printf("Ray tracing: light composite pipeline (formats %lu, %lu): %s\n",
++        RtLog("Ray tracing: light composite pipeline (formats %lu, %lu): %s\n",
+                     (unsigned long)f0, (unsigned long)f1,
+                     error ? error.localizedDescription.UTF8String : "unknown");
+     }
+@@ -5530,7 +5667,7 @@ void AddLights(const LightShader* shader, const void* const* data, const uint64_
+                 const float* g = floats(r.buffer, r.base + 11);
+                 if ((d < 30.0f || l.col[2] > l.col[0]) && g) {
+                     ++printed;
+-                    std::printf("Ray tracing: record %016llx/%d: d %5.1f value %.4f diffuse %.3f %.3f %.3f power %.1f specular %.3f %.3f %.3f\n",
++                    RtLog("Ray tracing: record %016llx/%d: d %5.1f value %.4f diffuse %.3f %.3f %.3f power %.1f specular %.3f %.3f %.3f\n",
+                                 (unsigned long long)shader->hash, i, d, l.value, l.col[0], l.col[1], l.col[2],
+                                 g[r.base + 7], g[r.base + 8], g[r.base + 9], g[r.base + 10]);
+                 }
+@@ -5650,7 +5787,7 @@ void SetLightNormal(void* texture) {
+         if (log && s.frame >= 900 && printed < 400 && !(s.frame == last && s.normal_frame == s.frame)) {
+             ++printed;
+             last = s.frame;
+-            std::printf("Ray tracing: normal slot frame %u: %p (%lux%lu fmt %lu) gbuf1 %p set_ids %p target0 %p extra %p\n",
++            RtLog("Ray tracing: normal slot frame %u: %p (%lux%lu fmt %lu) gbuf1 %p set_ids %p target0 %p extra %p\n",
+                         s.frame, texture, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat,
+                         (__bridge void*)s.gbuf[1], (__bridge void*)s.set_ids, (__bridge void*)s.gbuf_target0,
+                         (__bridge void*)s.gbuf_extra);
+@@ -5748,7 +5885,7 @@ int LightKind(State& s, const Frame& f, const GpuLight& l, const GameLight& g) {
+             }
+             if (dcam > 0.16f && dl > 0.09f && diff < 0.12f) {
+                 s.player_lights[sig] = true;
+-                std::printf("Ray tracing: light %.2f %.2f %.2f (%.1f m) follows the hunter\n", r, gr, b, R);
++                RtLog("Ray tracing: light %.2f %.2f %.2f (%.1f m) follows the hunter\n", r, gr, b, R);
+             }
+             it->second = {{w[0], w[1], w[2]}, {cam[0], cam[1], cam[2]}, now};
+             if (s.player_lights.count(sig)) {
+@@ -6187,7 +6324,7 @@ float LanternScale(State& s, const Frame& f, const GpuLight& l, const GameLight&
+         t->logged = true;
+         static int printed = 0;
+         if (printed++ < 40) {
+-            std::printf("Ray tracing: lamp at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m, %s) raised %.1fx\n", w[0], w[1],
++            RtLog("Ray tracing: lamp at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m, %s) raised %.1fx\n", w[0], w[1],
+                         w[2], r, gr, b, l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f, why, full);
+         }
+     }
+@@ -6204,7 +6341,7 @@ bool EndLights(const Frame& f, std::string& error) {
+         static int printed = 0;
+         if (log && s.frame > 400 && printed < 60) {
+             ++printed;
+-            std::printf("Ray tracing: run end frame %u: %zu lights, sets %d (%llu bytes), local split %d, camera %d, targets %p %p\n",
++            RtLog("Ray tracing: run end frame %u: %zu lights, sets %d (%llu bytes), local split %d, camera %d, targets %p %p\n",
+                         s.frame, s.seg_lights.size(), s.sets_buf ? 1 : 0, (unsigned long long)s.sets_bytes,
+                         s.seg_local_split ? 1 : 0, s.seg_cam_valid ? 1 : 0, (__bridge void*)s.seg_diffuse,
+                         (__bridge void*)s.seg_specular);
+@@ -6253,10 +6390,10 @@ bool EndLights(const Frame& f, std::string& error) {
+             ++s.stat_fit_failed;
+             static int printed = 0;
+             if (printed++ < 4) {
+-                std::printf("Ray tracing: light view space not matched (residual %.3g); camera rows",
++                RtLog("Ray tracing: light view space not matched (residual %.3g); camera rows",
+                             best);
+-                for (float v : s.seg_cam) std::printf(" %.4g", v);
+-                std::printf("; proj %.4g %.4g %.4g %.4g\n", f.proj[0], f.proj[1], f.proj[2], f.proj[3]);
++                for (float v : s.seg_cam) RtLog(" %.4g", v);
++                RtLog("; proj %.4g %.4g %.4g %.4g\n", f.proj[0], f.proj[1], f.proj[2], f.proj[3]);
+             }
+             return false;
+         }
+@@ -6347,7 +6484,7 @@ bool EndLights(const Frame& f, std::string& error) {
+                         static int told = 0;
+                         if (told++ < 64) {
+                             const float R = l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f;
+-                            std::printf("Ray tracing: checkpoint lamp at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m, model %d) "
++                            RtLog("Ray tracing: checkpoint lamp at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m, model %d) "
+                                         "raised %.1fx\n",
+                                         w[0], w[1], w[2], g.col[0], g.col[1], g.col[2], R, int(g.model), s.checkpoint_gain);
+                         }
+@@ -6541,7 +6678,7 @@ bool EndLights(const Frame& f, std::string& error) {
+             if (dump_at > 0.0f && since >= dump_at + next * gap && next < count && !lights.empty()) {
+                 ++next;
+                 const float* iv = f.inv_view;
+-                std::printf("Ray tracing: light dump (%.3f s after the level, frame %u, %zu lights) camera %.2f %.2f %.2f: the game's R m, colour, model, kind (0 real, 1 fill, 2 the hunter's), spot, distance, world\n",
++                RtLog("Ray tracing: light dump (%.3f s after the level, frame %u, %zu lights) camera %.2f %.2f %.2f: the game's R m, colour, model, kind (0 real, 1 fill, 2 the hunter's), spot, distance, world\n",
+                             since, s.frame, lights.size(), iv[3], iv[7], iv[11]);
+                 static const float near = EnvFloat("BB_RT_LIGHT_DUMP_NEAR", 1e9f);
+                 for (const GpuLight& l : lights) {
+@@ -6554,7 +6691,7 @@ bool EndLights(const Frame& f, std::string& error) {
+                     const bool spot = l.m[12] != 0.0f || l.m[13] != 0.0f || l.m[14] != 0.0f || l.m[15] != 0.0f;
+                     float w[3];
+                     for (int r = 0; r < 3; ++r) w[r] = iv[r * 4] * v[0] + iv[r * 4 + 1] * v[1] + iv[r * 4 + 2] * v[2] + iv[r * 4 + 3];
+-                    std::printf("  L R %6.2f  col %7.3f %7.3f %7.3f  m %.0f  k %d  %s  d %6.1f  w %8.2f %8.2f %8.2f", R,
++                    RtLog("  L R %6.2f  col %7.3f %7.3f %7.3f  m %.0f  k %d  %s  d %6.1f  w %8.2f %8.2f %8.2f", R,
+                                 l.col[0], l.col[1], l.col[2], std::floor(l.col[3]), kind, spot ? "spot" : "    ", dist,
+                                 w[0], w[1], w[2]);
+                     if (spot) {
+@@ -6563,9 +6700,9 @@ bool EndLights(const Frame& f, std::string& error) {
+                         float aw[3];
+                         for (int r = 0; r < 3; ++r) aw[r] = iv[r * 4] * a3[0] + iv[r * 4 + 1] * a3[1] + iv[r * 4 + 2] * a3[2];
+                         const float al = std::sqrt(aw[0] * aw[0] + aw[1] * aw[1] + aw[2] * aw[2]);
+-                        if (al > 0.0f) std::printf("  axis %+.2f %+.2f %+.2f", aw[0] / al, aw[1] / al, aw[2] / al);
++                        if (al > 0.0f) RtLog("  axis %+.2f %+.2f %+.2f", aw[0] / al, aw[1] / al, aw[2] / al);
+                     }
+-                    std::printf("\n");
++                    RtLog("\n");
+                 }
+             }
+         }
+@@ -6679,17 +6816,17 @@ bool EndLights(const Frame& f, std::string& error) {
+             const float* iv = f.inv_view;
+             {
+                 const float* m2 = static_cast<const float*>(s.probe_buf.contents) + 1000;
+-                std::printf("Ray tracing: moon ray: first hit %.2f m (instance %.0f), blocked %.0f, hit at view %.2f %.2f %.2f; own moon %.3f %.3f %.3f (on %.0f); "
++                RtLog("Ray tracing: moon ray: first hit %.2f m (instance %.0f), blocked %.0f, hit at view %.2f %.2f %.2f; own moon %.3f %.3f %.3f (on %.0f); "
+                             "baked sky %.4f, game map %.2f, visibility %.2f, own ray hit %.0f\n",
+                             m2[12], m2[13], m2[14], m2[15], m2[16], m2[17], m2[18], m2[19], m2[20], m2[21], m2[22], m2[23], m2[24], m2[25]);
+             }
+             {
+                 const float* m3 = static_cast<const float*>(s.probe_buf.contents) + 1000;
+                 const long inst = long(m3[11]);
+-                std::printf("Ray tracing: probe camera ray instance %ld, pixel shader %016llx\n", inst,
++                RtLog("Ray tracing: probe camera ray instance %ld, pixel shader %016llx\n", inst,
+                             inst >= 0 && size_t(inst) < s.scene_inst_ps.size() ? (unsigned long long)s.scene_inst_ps[size_t(inst)] : 0ull);
+             }
+-            std::printf("Ray tracing: moon probe frame %.0f set %.0f fx %.2f dir %+.3f %+.3f %+.3f view %+.3f %+.3f %+.3f "
++            RtLog("Ray tracing: moon probe frame %.0f set %.0f fx %.2f dir %+.3f %+.3f %+.3f view %+.3f %+.3f %+.3f "
+                         "camera forward %+.3f %+.3f %+.3f; scene hit %.3f m, depth %.3f m (instance %.0f)\n",
+                         m[8], m[0], m[4], m[1], m[2], m[3], m[5], m[6], m[7], iv[2], iv[6], iv[10], m[9], m[10], m[11]);
+             {
+@@ -6698,18 +6835,18 @@ bool EndLights(const Frame& f, std::string& error) {
+                 const int count = int(static_cast<const float*>(s.probe_buf.contents)[1199]);
+                 for (int j = 0; j < std::min(count, 8); ++j) {
+                     const float* t = all + j * 72;
+-                    std::printf("Ray tracing: set %d: A %+.2f %+.2f %+.2f col %.3f %.3f %.3f | B %+.2f %+.2f %+.2f col %.3f %.3f %.3f | "
++                    RtLog("Ray tracing: set %d: A %+.2f %+.2f %+.2f col %.3f %.3f %.3f | B %+.2f %+.2f %+.2f col %.3f %.3f %.3f | "
+                                 "C %+.2f %+.2f %+.2f col %.3f %.3f %.3f | D %+.2f %+.2f %+.2f col %.3f %.3f %.3f | flags %.0f %.0f | mask %.2f %.2f %.2f %.2f | [60] %.2f %.2f %.2f %.2f\n",
+                                 j, t[0], t[1], t[2], t[16], t[17], t[18], t[4], t[5], t[6], t[20], t[21], t[22], t[8], t[9], t[10],
+                                 t[24], t[25], t[26], t[12], t[13], t[14], t[28], t[29], t[30], t[64], t[65], t[68], t[69], t[70], t[71],
+                                 t[60], t[61], t[62], t[63]);
+                 }
+-                std::printf("Ray tracing: light set (72 floats):");
+-                for (int k = 0; k < 72; ++k) std::printf("%s%.3f", k % 4 == 0 ? (k % 16 == 0 ? "\n   " : " | ") : " ", st[k]);
+-                std::printf("\n");
++                RtLog("Ray tracing: light set (72 floats):");
++                for (int k = 0; k < 72; ++k) RtLog("%s%.3f", k % 4 == 0 ? (k % 16 == 0 ? "\n   " : " | ") : " ", st[k]);
++                RtLog("\n");
+             }
+             const float* q = static_cast<const float*>(s.probe_buf.contents);
+-            std::printf("Ray tracing: share probe visible %.3f of %.4f (%.4f lit, %.0f traced), %0.f tile lights\n", q[4], q[5], q[6], q[7], q[0]);
++            RtLog("Ray tracing: share probe visible %.3f of %.4f (%.4f lit, %.0f traced), %0.f tile lights\n", q[4], q[5], q[6], q[7], q[0]);
+         }
+         L.dl_clear_max = s.dl_clear_max;
+         L.moon_max = s.moon_max;
+@@ -6862,6 +6999,21 @@ bool EndLights(const Frame& f, std::string& error) {
+             [enc dispatchThreads:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+             // RT reflections (glossy pixels), at the shadows' resolution.
+             if (do_refl) {
++                // Their own encoder, for their own GPU time (samples 16-17).
++                [enc endEncoding];
++                if (timing) {
++                    MTLComputePassDescriptor* pd = [MTLComputePassDescriptor computePassDescriptor];
++                    pd.sampleBufferAttachments[0].sampleBuffer = s.samples;
++                    pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = base + 16;
++                    pd.sampleBufferAttachments[0].endOfEncoderSampleIndex = base + 17;
++                    enc = [cmd computeCommandEncoderWithDescriptor:pd];
++                } else {
++                    enc = [cmd computeCommandEncoder];
++                }
++                enc.label = @"bbnr rt reflections";
++                if (has_sets) [enc useResource:s.sets_buf usage:MTLResourceUsageRead];
++                for (id<MTLResource> r in s.scene_alpha) [enc useResource:r usage:MTLResourceUsageRead];
++                for (id<MTLAccelerationStructure> blas in s.scene_blas) [enc useResource:blas usage:MTLResourceUsageRead];
+                 for (int i = 0; i < 2; ++i) s.refls[i] = Sized(s, kTexRefl0 + i, MTLPixelFormatRGBA16Float, rw, rh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+                 s.refl_history = s.refl_hist[size_key];
+                 ReflParams RP{};
+@@ -6966,18 +7118,28 @@ bool EndLights(const Frame& f, std::string& error) {
+         if (timing) {
+             id<MTLCounterSampleBuffer> samples = s.samples;
+             const double tick = s.tick_ns;
++            const bool refl_timed = do_refl;
+             [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+-                NSData* data = [samples resolveCounterRange:NSMakeRange(base + 8, 4)];
+-                if (!data || data.length < 4 * sizeof(MTLCounterResultTimestamp)) return;
++                // Samples 8-9 (shadows), 10-11 (composite), 16-17 (reflections, if they ran).
++                NSData* data = [samples resolveCounterRange:NSMakeRange(base + 8, 10)];
++                if (!data || data.length < 10 * sizeof(MTLCounterResultTimestamp)) return;
+                 const auto* ts = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+                 State& st = St();
+                 std::scoped_lock l{st.mutex};
+-                for (int i = 0; i < 2; ++i) {
+-                    const uint64_t a0 = ts[i * 2].timestamp, b0 = ts[i * 2 + 1].timestamp;
++                for (int i = 0; i < 3; ++i) {
++                    if (i == 2 && !refl_timed) {
++                        st.gpu_last[8] = 0;
++                        break;
++                    }
++                    const int at = i == 2 ? 8 : i * 2;
++                    const uint64_t a0 = ts[at].timestamp, b0 = ts[at + 1].timestamp;
+                     if (a0 != MTLCounterErrorValue && b0 != MTLCounterErrorValue && b0 >= a0) {
+-                        st.gpu_light_ms[i] += double(b0 - a0) * tick / 1.0e6;
++                        const double ms = double(b0 - a0) * tick / 1.0e6;
++                        st.gpu_light_ms[i] += ms;
++                        st.gpu_last[6 + i] = ms;
+                     }
+                 }
++                if (refl_timed) ++st.gpu_refl_runs;
+                 ++st.gpu_light_frames;
+             }];
+         }
+@@ -7040,6 +7202,6 @@ float Exposure() {
+     auto& s = BbRt::St();
+     const bool paused = !s.paused.load();
+     s.paused.store(paused);
+-    std::printf("Ray tracing: %s (F9)\n", paused ? "off, the game's lighting" : "on");
++    BbRt::RtLog("Ray tracing: %s (F9)\n", paused ? "off, the game's lighting" : "on");
+     std::fflush(stdout);
+ }
