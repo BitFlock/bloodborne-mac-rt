@@ -23,43 +23,42 @@ own: `scripts/setup.sh` clones the runtime into `runtime/` (git-ignored), applie
 ## Conventions
 
 - Patch numbers have no gaps and give the apply order. A new patch takes the next number. A
-  patch that is no longer wanted is removed and the later ones are renumbered; the README never
-  mentions removed patches.
+  patch that is no longer wanted is removed and the later ones are renumbered.
 - One commit per patch, with Conventional Commits: `feat(rt): …`, `fix(rt): …`,
   `perf(rt): …`, `fix(upscaler): …`, `build(setup): …`, `docs(readme): …`. The body says what
   was wrong or what the patch adds, in a few sentences.
 - Every new setting goes into the README's settings table with its default.
 - Keep `README.md` short: lists of fixes and additions, and the settings table.
-- Commits are authored as `BitFlock <BitFlock@users.noreply.github.com>`.
 
 ## Making or changing a patch
 
-The code cannot be compiled outside macOS (Objective-C++ and Metal). In a Linux session, check
-by applying, not by building:
+Write patches in a scratch clone, so `runtime/` stays exactly the applied series:
 
 ```bash
-git clone https://github.com/bloodborne-native/bloodborne-runtime /tmp/rt
-cd /tmp/rt && git checkout c61d264
-for p in /path/to/this/repo/patches/*.patch; do git apply "$p" || echo "FAIL $p"; done
+REPO=$PWD                                 # this repository
+git clone -q --shared runtime "$TMPDIR/rt"
+cd "$TMPDIR/rt" && git checkout -q c61d264
+for p in "$REPO"/patches/*.patch; do git apply "$p" || echo "FAIL $p"; done
 git add -A && git commit -qm series      # the base for a new patch
 # edit, then:
-git diff > /path/to/this/repo/patches/00NN-name.patch
+git diff > "$REPO"/patches/00NN-name.patch
 ```
 
 To change an existing patch in the middle of the series, apply the patches before it, commit,
 apply it, edit, take the diff, then check that every later patch still applies on top.
 
-On the Mac, the user builds and installs:
+Build and install from the repository root. `scripts/setup.sh` applies new patches to
+`runtime/` and builds. After a patch earlier in the series changed, reset `runtime/` first
+(`git -C runtime checkout -- . && git -C runtime clean -fd && rm runtime/.git/bb-mac-rt-patches`;
+ignored files such as the build output and `bbport.ini` stay).
 
-```fish
-cd runtime
-bash build.sh
-cp out/gpu/libbbgpu.dylib /Applications/<App>.app/Contents/Frameworks/libbbgpu.dylib
-codesign --force --deep --sign - /Applications/<App>.app
+```bash
+scripts/setup.sh
+cp runtime/out/gpu/libbbgpu.dylib /Applications/Bloodborne-RT.app/Contents/Frameworks/
+codesign --force --deep --sign - /Applications/Bloodborne-RT.app
 ```
 
-The user's shell is fish: give Mac commands in fish syntax, and use `command ls` (ls is aliased
-to eza).
+The user's shell is fish: commands for the user to run go in fish syntax.
 
 ## How the ray tracing is structured (`bbnr_rt.mm`)
 
@@ -102,8 +101,8 @@ to eza).
 
 ## Debugging
 
-- Log: `~/Library/Application Support/bloodborne_mac/logs/last.log`. The session cannot read
-  that folder; ask the user to copy it to `~/Downloads`. Settings go in the launcher's "Extra
+- Log: `~/Library/Application Support/bloodborne_mac/logs/last.log`, read it there (older runs
+  sit next to it, named by date). The user runs the game. Settings go in the launcher's "Extra
   environment variables" field (`NAME=value` separated by spaces). The launcher drops `rt_*`
   keys from `bbport.ini`.
 - `BB_RT_LIGHT_DUMP=<s> BB_RT_LIGHT_DUMP_GAP=<s> BB_RT_LIGHT_DUMP_COUNT=<n>
@@ -114,8 +113,8 @@ to eza).
   light classes.
 - A hang: the log has a `GPU watchdog` line ("threads are waiting for each other": CPU side;
   "the GPU is stuck": GPU side). Sample the game process with
-  `sample (pgrep -x bb-probe) 10 -file ~/Downloads/bb-sample.txt` (the launcher is a separate
-  process).
+  `sample $(pgrep -x bb-probe) 10 -file "$TMPDIR/bb-sample.txt"` while it hangs (the launcher
+  is a separate process).
 - `MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog MTL_DEBUG_LAYER_WARNING_MODE=ignore`
   reports invalid Metal use, including "being destroyed while still required" for lifetime
   bugs. `MTL_SHADER_VALIDATION=1` changes the timing enough to hide races.
