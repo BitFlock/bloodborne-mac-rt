@@ -27,7 +27,7 @@ were ported to Metal here.
 
 ## This fork
 
-Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` to `0018`.
+Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` to `0019`.
 `scripts/setup.sh` applies all of them.
 
 **Fixes**
@@ -46,7 +46,11 @@ Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` 
 - Separate brightness for lanterns and for the checkpoint lamp.
 - Distant animated models are refitted less often (about 1 ms less BLAS time).
 - The log times GI, fog, reflections and the rest separately, reports frame pacing every 300
-  frames, and writes a `slow at` line for each stretch under 20 FPS.
+  frames, and writes a `slow at` line for each stretch under 20 FPS. Log lines are written in
+  one piece (no more hitch at each stats print).
+- bloodborne-pc-path-tracing's BLAS cache rules: one BLAS per copy of a repeated draw (animated
+  models drawn twice a frame were rebuilt in full every frame), staggered rebuilds, a rebuild
+  budget per frame and a memory cap.
 
 **Settings**
 
@@ -66,6 +70,10 @@ Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` 
 | `BB_RT_FIRE_LIFT` | 0.5 | How far fire pits lift their light (m) |
 | `BB_RT_FIRE_LIFT_RMIN` | 10 | Smallest range of a fire that counts as a fire pit (m) |
 | `BB_RT_DYN_NEAR` / `BB_RT_DYN_FAR` | 10 / 25 | Distances (m) beyond which animated models refit every 2nd / 4th frame. 0: off |
+| `BB_RT_OCCURRENCE_KEY` | 1 | A draw repeated in a frame gets its own BLAS per copy. 0: copies share one |
+| `BB_RT_REFIT_STAGGER` | 1 | Spread animated models' periodic rebuilds over `BB_RT_DYN_REBUILD` frames. 0: off |
+| `BB_RT_REBUILD_BUDGET` | 1048576 | Triangles of full BLAS builds a frame; the rest wait a frame. 0: no limit |
+| `BB_RT_BLAS_MB` | 4096 | BLAS cache size (MiB); over it the least recently drawn entries go. 0: no cap |
 | `BB_METAL_QUEUE_DEPTH` | 1024 | Command buffers Metal's queue may hold |
 
 The flicker and sway defaults come from bloodborne-pc-path-tracing, whose soft light sources and

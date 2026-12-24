@@ -1,0 +1,191 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index e8e118b..d7163a4 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -3228,6 +3228,14 @@ int EnvInt(const char* name, int fallback) {
+     double gpu_last[9]{};
+     // Animated models' full builds by reason (see BuildScene), and those never built before.
+     uint64_t stat_dyn_full[5]{}, stat_dyn_first = 0;
++    // The BLAS cache rules of bloodborne-pc-path-tracing (rt_blas_cache.h, "BLAS cache" and
++    // "Hitches" in its PATH_TRACING.md): the occurrence in the key, the refit stagger, the rebuild
++    // budget and a memory cap.
++    bool occ_key = true;          ///< BB_RT_OCCURRENCE_KEY
++    bool refit_stagger = true;    ///< BB_RT_REFIT_STAGGER
++    int64_t rebuild_budget = 0;   ///< BB_RT_REBUILD_BUDGET triangles of full builds a frame (0: no limit)
++    uint64_t blas_cap = 0;        ///< BB_RT_BLAS_MB in bytes (0: no cap)
++    uint64_t stat_deferred = 0, stat_held = 0, stat_budget_refits = 0, stat_capped = 0;
+     uint32_t last_lights = 0, last_instances = 0, last_dynamic = 0, last_refitted = 0, last_built = 0;
+ };
+ 
+@@ -3395,6 +3403,10 @@ bool Ready(void* device_handle) {
+         s.debug_gain = EnvFloat("BB_RT_DEBUG_GAIN", 0.15f);
+         s.blas_cache = EnvInt("BB_RT_BLAS_CACHE", 1);
+         s.dyn_rebuild = std::max(1, EnvInt("BB_RT_DYN_REBUILD", 30));
++        s.occ_key = EnvInt("BB_RT_OCCURRENCE_KEY", 1) != 0;
++        s.refit_stagger = EnvInt("BB_RT_REFIT_STAGGER", 1) != 0;
++        s.rebuild_budget = std::max(0, EnvInt("BB_RT_REBUILD_BUDGET", 1048576));
++        s.blas_cap = uint64_t(std::max(0, EnvInt("BB_RT_BLAS_MB", 4096))) * 1048576ull;
+         s.dyn_near = std::max(0.0f, EnvFloat("BB_RT_DYN_NEAR", 10.0f));
+         s.dyn_far = std::max(0.0f, EnvFloat("BB_RT_DYN_FAR", 25.0f));
+         s.skin_mask = EnvInt("BB_RT_SKIN_MASK", -1);
+@@ -3923,6 +3935,20 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         std::unordered_map<uint64_t, uint32_t> occurrences;
+         for (const Draw& d : s.draws) ++occurrences[d.key];
+         int64_t refresh_budget = s.refresh_tris;
++        // BB_RT_REBUILD_BUDGET: triangles of full builds this frame (refits are free). The first
++        // full build always fits, so a draw larger than the budget still builds.
++        int64_t build_budget = s.rebuild_budget > 0 ? s.rebuild_budget : INT64_MAX;
++        bool built_any = false;
++        const auto fits = [&](uint32_t t) { return !built_any || int64_t(t) <= build_budget; };
++        const auto spend = [&](uint32_t t) {
++            build_budget -= int64_t(t);
++            built_any = true;
++        };
++        // BB_RT_OCCURRENCE_KEY: the n-th draw of a key in the frame has its own entry. Copies of one
++        // key used to share an entry: an animated model drawn twice a frame took two refit slots
++        // a frame, ran out of slots and was built in full (~110 a frame at the Central Yharnam
++        // bonfire mob). The draws are sorted, so the copies of a key are in submission order.
++        std::unordered_map<uint64_t, uint32_t> occ_seen;
+         const auto new_blas = [&](uint64_t bytes) -> id<MTLAccelerationStructure> {
+             id<MTLAccelerationStructure> a = [s.device newAccelerationStructureWithSize:bytes];
+             if (a) s.cache_bytes += bytes;
+@@ -3934,6 +3960,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+             s.retired.emplace_back(s.frame, a);
+         };
+         for (const Draw& d : s.draws) {
++            const uint32_t occ = s.occ_key ? occ_seen[d.key]++ : 0u;
+             id<MTLBuffer> index = (__bridge id<MTLBuffer>)d.index_buffer;
+             if (!index || d.index_count < 3 || (d.index_size != 2 && d.index_size != 4) ||
+                 d.index_offset % d.index_size != 0 ||
+@@ -3965,7 +3992,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                     [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                 desc.geometryDescriptors = @[ g ];
+                 triangles += tris;
+-                const uint64_t key = d.key ^ (uint64_t(k + 1) * 0x9E3779B97F4A7C15ull);
++                const uint64_t key = d.key ^ (uint64_t(k + 1) * 0x9E3779B97F4A7C15ull) ^
++                                     (uint64_t(occ) * 0xC2B2AE3D27D4EB4Full);
+                 const bool dynamic = !s.blas_cache || d.dynamic || occurrences[d.key] > 1 ||
+                                      !f.camera_valid;
+                 State::Entry& e = s.cache[key];
+@@ -4036,6 +4064,27 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                         }
+                     }
+                     bool keep = period > 1 && cur_ok && s.frame - e.dyn_frame[cur] < period;
++                    // Over the rebuild budget, a full build waits: the periodic one refits once
++                    // more, one with a structure of the same triangles keeps it a frame, and one
++                    // with none is left out this frame (retried next frame).
++                    bool budget_refit = false;
++                    if (!keep) {
++                        const bool can_refit = cur >= 0 && e.dyn[cur] && e.dyn_cur == cur &&
++                                               s.frame - e.dyn_frame[cur] <= 8 && e.dyn_tris == tris;
++                        const bool periodic = s.frame - e.dyn_built >= uint32_t(s.dyn_rebuild);
++                        if ((!can_refit || periodic) && !fits(tris)) {
++                            if (can_refit) {
++                                budget_refit = true;
++                                ++s.stat_budget_refits;
++                            } else if (cur_ok) {
++                                keep = true;
++                                ++s.stat_held;
++                            } else {
++                                ++s.stat_deferred;
++                                continue;
++                            }
++                        }
++                    }
+                     // The slot to make it in: one no frame in flight still places.
+                     int dst = -1;
+                     if (!keep) {
+@@ -4093,7 +4142,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                     // Refitted from the newest structure (the last frame's, or a kept one's).
+                     const bool refit = cur >= 0 && cur != dst && e.dyn[cur] && e.dyn_cur == cur &&
+                                        s.frame - e.dyn_frame[cur] <= 8 && e.dyn_tris == tris &&
+-                                       s.frame - e.dyn_built < uint32_t(s.dyn_rebuild) &&
++                                       (budget_refit || s.frame - e.dyn_built < uint32_t(s.dyn_rebuild)) &&
+                                        e.dyn_bytes[dst] >= e.dyn_bytes[cur];
+                     builds.push_back({e.dyn[dst], desc, scratch_used, refit ? e.dyn[cur] : nil});
+                     scratch_used = align(scratch_used + (refit ? sz.refitScratchBufferSize
+@@ -4109,10 +4158,19 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                                         : s.frame - e.dyn_built >= uint32_t(s.dyn_rebuild) ? 3
+                                                                                       : 4;
+                         ++s.stat_dyn_full[why];
+-                        if (why == 0 && e.dyn_built == 0) ++s.stat_dyn_first;
+-                        e.dyn_built = s.frame;
++                        const bool first_build = e.dyn_built == 0;
++                        if (why == 0 && first_build) ++s.stat_dyn_first;
++                        // BB_RT_REFIT_STAGGER: an entry's first build starts its rebuild count at a
++                        // phase from its key, so models that appear together (an area's first
++                        // frame) do not all rebuild on the same frame every BB_RT_DYN_REBUILD
++                        // frames (bloodborne-pc-path-tracing's RefitPhase: 120 -> at most 2).
++                        const uint32_t phase = s.refit_stagger && first_build
++                                                   ? uint32_t((key >> 17) % uint64_t(s.dyn_rebuild)) : 0u;
++                        e.dyn_built = s.frame - phase;
++                        if (e.dyn_built == 0) e.dyn_built = 1;
+                         built_tris += tris;
+                         ++built_count;
++                        spend(tris);
+                     }
+                     e.dyn_tris = tris;
+                     e.dyn_frame[dst] = s.frame;
+@@ -4136,7 +4194,12 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                     continue;
+                 }
+                 const bool stale = e.blas && s.frame - e.built_frame > uint32_t(s.refresh_frames) &&
+-                                   refresh_budget >= int64_t(tris);
++                                   refresh_budget >= int64_t(tris) && fits(tris);
++                if ((!e.blas || e.triangles != tris) && !fits(tris)) {
++                    // Over the rebuild budget with nothing usable: left out this frame.
++                    ++s.stat_deferred;
++                    continue;
++                }
+                 if (!e.blas || e.triangles != tris || stale) {
+                     const MTLAccelerationStructureSizes sz =
+                         [s.device accelerationStructureSizesWithDescriptor:desc];
+@@ -4160,6 +4223,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                     scratch_used = align(scratch_used + sz.buildScratchBufferSize);
+                     built_tris += tris;
+                     ++built_count;
++                    spend(tris);
+                     Inst in{blas, {}};
+                     in.ps = d.ps_hash;
+                     in.key = d.key;
+@@ -4235,6 +4299,26 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                     ++it;
+                 }
+             }
++            // BB_RT_BLAS_MB: over the cap, the least recently drawn entries go (never one drawn
++            // this frame) until the cache is under 75 % of it (bloodborne-pc-path-tracing's pool).
++            if (s.blas_cap > 0 && s.cache_bytes > s.blas_cap) {
++                std::vector<std::pair<uint32_t, uint64_t>> order;
++                order.reserve(s.cache.size());
++                for (const auto& [k, e] : s.cache) {
++                    if (e.used_frame != s.frame) order.emplace_back(e.used_frame, k);
++                }
++                std::sort(order.begin(), order.end());
++                const uint64_t target = s.blas_cap / 4 * 3;
++                for (const auto& [used, k] : order) {
++                    if (s.cache_bytes <= target) break;
++                    auto it = s.cache.find(k);
++                    if (it->second.uvs) s.retired_uvs.emplace_back(s.frame, it->second.uvs);
++                    retire(it->second.blas);
++                    for (auto& a : it->second.dyn) retire(a);
++                    s.cache.erase(it);
++                    ++s.stat_capped;
++                }
++            }
+         }
+         std::erase_if(s.retired, [&](const auto& r) { return s.frame - r.first > KeepFrames; });
+         std::erase_if(s.retired_uvs, [&](const auto& r) { return s.frame - r.first > KeepFrames; });
+@@ -5215,6 +5299,13 @@ bool Encode(const Frame& f, std::string& error) {
+                         double(s.stat_dyn_full[4]) / n);
+             for (auto& v : s.stat_dyn_full) v = 0;
+             s.stat_dyn_first = 0;
++            RtLog("Ray tracing: BLAS rules: occurrence key %d, refit stagger %d; rebuild budget %lld triangles: "
++                  "%.1f a frame left out, %.1f kept a frame, %.1f refitted once more; memory cap %llu MiB: "
++                  "%llu entries evicted\n",
++                  s.occ_key ? 1 : 0, s.refit_stagger ? 1 : 0, (long long)s.rebuild_budget, double(s.stat_deferred) / n,
++                  double(s.stat_held) / n, double(s.stat_budget_refits) / n,
++                  (unsigned long long)(s.blas_cap / 1048576ull), (unsigned long long)s.stat_capped);
++            s.stat_deferred = s.stat_held = s.stat_budget_refits = s.stat_capped = 0;
+             RtLog("Ray tracing: moon traced in %llu frames; alpha test: %.1f instances; surfaces "
+                         "with albedo %.1f; %.1f textures a frame, %llu surface gathers\n",
+                         (unsigned long long)s.stat_moon_frames, double(s.stat_alpha_instances) / n,
