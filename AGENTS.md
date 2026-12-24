@@ -24,6 +24,10 @@ own: `scripts/setup.sh` clones the runtime into `runtime/` (git-ignored), applie
 
 - Patch numbers have no gaps and give the apply order. A new patch takes the next number. A
   patch that is no longer wanted is removed and the later ones are renumbered.
+- One patch per topic (changes tested together go together, e.g. the BLAS cache rules ported from
+  bloodborne-pc-path-tracing), each behaviour behind its own `BB_RT_*` switch so it can be turned
+  off without dropping the patch. A patch still unreleased may be amended while its topic is
+  open.
 - One commit per patch, with Conventional Commits: `feat(rt): …`, `fix(rt): …`,
   `perf(rt): …`, `fix(upscaler): …`, `build(setup): …`, `docs(readme): …`. The body says what
   was wrong or what the patch adds, in a few sentences.
