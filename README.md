@@ -27,7 +27,7 @@ were ported to Metal here.
 
 ## This fork
 
-Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` to `0019`.
+Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` to `0020`.
 `scripts/setup.sh` applies all of them.
 
 **Fixes**
@@ -51,6 +51,10 @@ Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` 
 - bloodborne-pc-path-tracing's BLAS cache rules: one BLAS per copy of a repeated draw (animated
   models drawn twice a frame were rebuilt in full every frame), staggered rebuilds, a rebuild
   budget per frame and a memory cap.
+- Cheaper `BB_RT_LOOK=1`, with bloodborne-pc-path-tracing's measured defaults: traced reflections
+  from gloss 0.6 up (`BB_RT_REFLECT_MIN_GLOSS`, was 0.45) and 4 steps per fog march
+  (`BB_RT_FOG_STEPS`, `BB_RT_FOG_LAMP_STEPS`, `BB_RT_MOON_HAZE_STEPS`, `BB_RT_WINDOW_HAZE_STEPS`,
+  were 12, 6, 12, 8).
 
 **Settings**
 

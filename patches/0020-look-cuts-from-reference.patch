@@ -1,0 +1,81 @@
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index d7163a4..d958ee8 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -2952,7 +2952,7 @@ int EnvInt(const char* name, int fallback) {
+     id<MTLTexture> refls[2];
+     bool refl_history = false;
+     int reflections = 1;
+-    float refl_min_gloss = 0.45f, refl_strength = 1.0f;
++    float refl_min_gloss = 0.6f, refl_strength = 1.0f;
+     uint64_t stat_refl_frames = 0;
+     id<MTLComputePipelineState> p_fogshafts, p_fogapply;
+     id<MTLBuffer> fog_buf;          ///< this frame's fog sets (the light composite's buffer 0)
+@@ -2960,7 +2960,7 @@ int EnvInt(const char* name, int fallback) {
+     id<MTLTexture> fogs[2];
+     id<MTLTexture> fogl[2];         ///< the lamp haze (RGBA16F, fog resolution)
+     float lamp_density = 0.0f, lamp_g = 0.2f;
+-    int lamp_steps = 6;
++    int lamp_steps = 4;
+     float lamp_max_r = 25.0f;
+     int lamp_warm = 1;
+     float lamp_r = 1.0f; ///< BB_RT_FOG_LAMP_R: the haze's sphere, this share of a light's game range
+@@ -3104,8 +3104,8 @@ int EnvInt(const char* name, int fallback) {
+     float window_haze = 0.0f; ///< BB_RT_WINDOW_HAZE: the beams' air (1/m)
+     float moon_haze = 0.0f, moon_haze_g = 0.5f, moon_haze_dist = 40.0f; ///< BB_RT_MOON_HAZE, _G, _DIST
+     float moon_haze_open = 8.0f; ///< BB_RT_MOON_HAZE_OPEN (m)
+-    int moon_haze_steps = 12; ///< BB_RT_MOON_HAZE_STEPS
+-    int window_haze_steps = 8; ///< BB_RT_WINDOW_HAZE_STEPS
++    int moon_haze_steps = 4; ///< BB_RT_MOON_HAZE_STEPS
++    int window_haze_steps = 4; ///< BB_RT_WINDOW_HAZE_STEPS
+     uint64_t stat_window_flagged = 0, stat_window_pixels = 0;
+     std::unordered_map<uint64_t, WindowInfo> windows; ///< each window's inventory, by its draw's identity
+     uint32_t window_next_id = 1;
+@@ -3141,7 +3141,7 @@ int EnvInt(const char* name, int fallback) {
+     int shot_session = 0;
+     bool fog_history = false;
+     float fog_prev_view[12]{}, fog_prev_proj[4]{}, fog_prev_jitter[2]{}, fog_prev_size[2]{};
+-    int fog_shafts = 1, fog_steps = 12, fog_split = 0, refl_split = 0;
++    int fog_shafts = 1, fog_steps = 4, fog_split = 0, refl_split = 0;
+     float fog_shaft = 0.6f;
+     id<MTLBuffer> fog_stats;      ///< per ring slot: the sum of the shares (1/1024) and the count
+     float fog_mean = 1.0f;
+@@ -3460,11 +3460,14 @@ bool Ready(void* device_handle) {
+         s.gi_scale = std::clamp(EnvInt("BB_RT_GI_SCALE", 2), 1, 4);
+         s.reflections = EnvInt("BB_RT_REFLECT", look ? 1 : 0);
+         s.fog_shafts = EnvInt("BB_RT_FOG", look ? 1 : 0);
+-        s.fog_steps = std::clamp(EnvInt("BB_RT_FOG_STEPS", 12), 1, 32);
++        // 4 steps per fog march (moon, lamps, indoor moon, window beams), jittered per pixel and
++        // frame with history, as bloodborne-pc-path-tracing's "Fog march 4 steps by default"
++        // (8 -> 4: 1.06 -> 0.65 ms, no visible banding); they were 12, 6, 12 and 8.
++        s.fog_steps = std::clamp(EnvInt("BB_RT_FOG_STEPS", 4), 1, 32);
+         s.fog_split = EnvInt("BB_RT_FOG_SPLIT", 0);
+         s.lamp_density = std::max(0.0f, EnvFloat("BB_RT_FOG_LAMPS", look ? (drama ? 0.04f : 0.02f) : 0.0f));
+         s.lamp_g = std::clamp(EnvFloat("BB_RT_FOG_LAMP_G", 0.2f), -0.9f, 0.9f);
+-        s.lamp_steps = std::clamp(EnvInt("BB_RT_FOG_LAMP_STEPS", 6), 1, 32);
++        s.lamp_steps = std::clamp(EnvInt("BB_RT_FOG_LAMP_STEPS", 4), 1, 32);
+         s.lamp_max_r = std::max(0.5f, EnvFloat("BB_RT_FOG_LAMP_MAX_R", 25.0f));
+         s.lamp_warm = EnvInt("BB_RT_FOG_LAMP_WARM", 1);
+         s.lamp_r = std::clamp(EnvFloat("BB_RT_FOG_LAMP_R", 1.0f), 0.1f, 3.0f);
+@@ -3581,8 +3584,8 @@ bool Ready(void* device_handle) {
+         s.moon_haze_g = std::clamp(EnvFloat("BB_RT_MOON_HAZE_G", 0.5f), -0.9f, 0.9f);
+         s.moon_haze_dist = std::clamp(EnvFloat("BB_RT_MOON_HAZE_DIST", 40.0f), 1.0f, 200.0f);
+         s.moon_haze_open = std::clamp(EnvFloat("BB_RT_MOON_HAZE_OPEN", 8.0f), 0.5f, 300.0f);
+-        s.moon_haze_steps = std::clamp(EnvInt("BB_RT_MOON_HAZE_STEPS", 12), 1, 64);
+-        s.window_haze_steps = std::clamp(EnvInt("BB_RT_WINDOW_HAZE_STEPS", 8), 1, 64);
++        s.moon_haze_steps = std::clamp(EnvInt("BB_RT_MOON_HAZE_STEPS", 4), 1, 64);
++        s.window_haze_steps = std::clamp(EnvInt("BB_RT_WINDOW_HAZE_STEPS", 4), 1, 64);
+         s.window_beyond = std::clamp(EnvFloat("BB_RT_WINDOW_BEYOND", 1.5f), 0.0f, 50.0f);
+         s.sky_lum = std::max(0.0f, EnvFloat("BB_RT_SKY_LUM", 0.005f));
+         s.flame_dim_fill = EnvInt("BB_RT_FLAME_DIM_FILL", 0);
+@@ -3603,7 +3606,9 @@ bool Ready(void* device_handle) {
+         s.ae_hold = std::clamp(EnvFloat("BB_RT_AE_HOLD", 0.25f), 0.0f, 2.0f);
+         s.refl_split = EnvInt("BB_RT_REFLECT_SPLIT", 0);
+         s.fog_shaft = std::clamp(EnvFloat("BB_RT_FOG_SHAFT", 0.6f), 0.0f, 1.0f);
+-        s.refl_min_gloss = EnvFloat("BB_RT_REFLECT_MIN_GLOSS", 0.45f);
++        // Traced reflections from gloss 0.6 (roughness 0.4) up, as bloodborne-pc-path-tracing's
++        // "Forest reflections: rough cutoff 0.4" (0.6 -> 0.4 halved its reflect pass, 6.2 -> 3.1 ms).
++        s.refl_min_gloss = EnvFloat("BB_RT_REFLECT_MIN_GLOSS", 0.6f);
+         s.refl_strength = std::clamp(EnvFloat("BB_RT_REFLECT_STRENGTH", 1.0f), 0.0f, 1.0f);
+         s.ambient_spec = std::max(0.0f, EnvFloat("BB_RT_AMBIENT_SPEC", drama ? 0.5f : 1.0f));
+         s.moon = EnvInt("BB_RT_MOON", 1);
